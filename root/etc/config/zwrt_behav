@@ -1,0 +1,4 @@
+config global 'main'
+	option enabled '1'
+	option lan_dev 'br-lan'
+	option total_dl_mbps '1000'

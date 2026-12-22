@@ -1,0 +1,395 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# zwrt-behav —— Pure nftables + tc HTB client rate limit, schedule block & traffic quota engine.
+# Zero resident daemon: invoked by init.d reload, RPC saves, and on-demand cron (only when schedules/quotas exist).
+
+set -u
+
+SR="${ZWRT_BEHAV_SYSROOT:-}"
+CFG_FILE="${SR}/etc/config/zwrt_behav"
+CRON_FILE="${SR}/etc/crontabs/root"
+CRON_MARK="# zwrt-behav-tick"
+STATE_TMP="${SR}/tmp/zwrt-behav-state"
+USAGE_FILE="${SR}/etc/zwrt-behav-usage.state"
+NFT_DUMP_OUT="${SR}/tmp/zwrt-behav.nft"
+TC_LOG_OUT="${SR}/tmp/zwrt-behav.tc"
+
+mkdir -p "${SR}/tmp" "${SR}/etc" 2>/dev/null || true
+
+log() { logger -t zwrt-behav "$*" 2>/dev/null || true; }
+
+to_min() {
+	local hm="$1" h m
+	h="${hm%%:*}"; m="${hm#*:}"
+	h="${h#0}"; [ -z "$h" ] && h=0
+	m="${m#0}"; [ -z "$m" ] && m=0
+	echo $(( h * 60 + m ))
+}
+
+in_window() {
+	local now_hm="$1" start_hm="$2" end_hm="$3" now_m start_m end_m
+	now_m=$(to_min "$now_hm")
+	start_m=$(to_min "$start_hm")
+	end_m=$(to_min "$end_hm")
+	[ "$start_m" -eq "$end_m" ] && return 1
+	if [ "$start_m" -lt "$end_m" ]; then
+		[ "$now_m" -ge "$start_m" ] && [ "$now_m" -lt "$end_m" ]
+	else
+		[ "$now_m" -ge "$start_m" ] || [ "$now_m" -lt "$end_m" ]
+	fi
+}
+
+day_matches() {
+	local dow="$1" days="$2"
+	[ -z "$days" ] && return 0
+	case ",$days," in
+		*",$dow,"*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+mac_hex() {
+	echo "$1" | tr 'A-F' 'a-f' | tr -d ':'
+}
+
+read_global() {
+	ENABLED="1"
+	LAN_DEV="br-lan"
+	TOTAL_DL="1000"
+	[ -f "$CFG_FILE" ] || return 0
+	local in_g=0 line k v
+	while IFS= read -r line; do
+		case "$line" in
+			"config global"*) in_g=1 ;;
+			"config "*) in_g=0 ;;
+			*)
+				[ "$in_g" = 1 ] || continue
+				set -- $line
+				[ "${1:-}" = "option" ] || continue
+				k="${2:-}"; v=$(echo "${3:-}" | tr -d "'\"")
+				case "$k" in
+					enabled) ENABLED="$v" ;;
+					lan_dev) [ -n "$v" ] && LAN_DEV="$v" ;;
+					total_dl_mbps) [ -n "$v" ] && TOTAL_DL="$v" ;;
+				esac
+				;;
+		esac
+	done < "$CFG_FILE"
+}
+
+# Parse device sections into tab-separated rows:
+# mac \t enabled \t blocked \t down_kbps \t up_kbps \t sched_en \t sched_s \t sched_e \t sched_days \t quota_mb \t quota_period
+list_devices() {
+	[ -f "$CFG_FILE" ] || return 0
+	awk '
+	function emit() {
+		if (in_dev && mac != "") {
+			printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				tolower(mac), en, blk, dn, up, sen, ss, se, sd, qm, qp
+		}
+	}
+	function clean(s) { gsub(/^["'\'']|["'\'']$/, "", s); return s }
+	/^config device/ {
+		emit()
+		in_dev=1; mac=""; en="1"; blk="0"; dn="0"; up="0"
+		sen="0"; ss="23:00"; se="07:00"; sd="1,2,3,4,5,6,7"; qm="0"; qp="daily"
+		next
+	}
+	/^config / { emit(); in_dev=0; next }
+	in_dev && $1 == "option" {
+		k=$2; v=clean($3)
+		if (k == "mac") mac=v
+		else if (k == "enabled") en=v
+		else if (k == "blocked") blk=v
+		else if (k == "down_kbps") dn=v
+		else if (k == "up_kbps") up=v
+		else if (k == "sched_enabled") sen=v
+		else if (k == "sched_start") ss=v
+		else if (k == "sched_end") se=v
+		else if (k == "sched_days") sd=v
+		else if (k == "quota_mb") qm=v
+		else if (k == "quota_period") qp=v
+	}
+	END { emit() }
+	' "$CFG_FILE"
+}
+
+resolve_mac_ip() {
+	local mac="$1" ip=""
+	if [ -r "${SR}/proc/net/arp" ]; then
+		ip=$(awk -v m="$mac" 'NR>1 && tolower($4)==m && $3!="0x0" {print $1; exit}' "${SR}/proc/net/arp")
+	fi
+	if [ -z "$ip" ] && [ -r "${SR}/tmp/dhcp.leases" ]; then
+		ip=$(awk -v m="$mac" 'tolower($2)==m {print $3; exit}' "${SR}/tmp/dhcp.leases")
+	fi
+	echo "$ip"
+}
+
+# Read kernel nft counter bytes for cnt_<hex> (0 if unavailable)
+read_nft_counter_bytes() {
+	local hex="$1"
+	if [ -n "$SR" ]; then
+		if [ -r "${SR}/tmp/mock-nft-counters" ]; then
+			awk -v k="cnt_${hex}" '$1==k {print $2; exit}' "${SR}/tmp/mock-nft-counters"
+		else
+			echo 0
+		fi
+		return 0
+	fi
+	command -v nft >/dev/null 2>&1 || { echo 0; return 0; }
+	nft list counter inet zwrt_behav "cnt_${hex}" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="bytes") {print $(i+1); exit}}'
+}
+
+get_usage_entry() {
+	local mac="$1" field="$2"
+	[ -r "$USAGE_FILE" ] || { echo ""; return 0; }
+	awk -F'\t' -v m="$mac" -v f="$field" '$1==m {print $f; exit}' "$USAGE_FILE"
+}
+
+save_usage_line() {
+	local mac="$1" period_key="$2" total_bytes="$3" last_nft="$4" tmpf="${USAGE_FILE}.tmp.$$"
+	touch "$USAGE_FILE" 2>/dev/null || true
+	awk -F'\t' -v m="$mac" '$1!=m' "$USAGE_FILE" > "$tmpf" 2>/dev/null || true
+	printf '%s\t%s\t%s\t%s\n' "$mac" "$period_key" "$total_bytes" "$last_nft" >> "$tmpf"
+	mv "$tmpf" "$USAGE_FILE" 2>/dev/null || rm -f "$tmpf"
+}
+
+reset_quota() {
+	local target="${1:-all}" tmpf="${USAGE_FILE}.tmp.$$"
+	if [ "$target" = "all" ]; then
+		: > "$USAGE_FILE" 2>/dev/null || true
+	else
+		local low
+		low=$(echo "$target" | tr 'A-F' 'a-f')
+		if [ -r "$USAGE_FILE" ]; then
+			awk -F'\t' -v m="$low" '$1!=m' "$USAGE_FILE" > "$tmpf" 2>/dev/null || true
+			mv "$tmpf" "$USAGE_FILE" 2>/dev/null || rm -f "$tmpf"
+		fi
+	fi
+	apply_rules
+}
+
+stop_rules() {
+	if [ -z "$SR" ]; then
+		if command -v nft >/dev/null 2>&1; then
+			nft 'add table inet zwrt_behav; delete table inet zwrt_behav' >/dev/null 2>&1 || true
+		fi
+		read_global
+		if command -v tc >/dev/null 2>&1; then
+			tc qdisc del dev "$LAN_DEV" root >/dev/null 2>&1 || true
+		fi
+	fi
+	rm -f "$NFT_DUMP_OUT" "$TC_LOG_OUT" "$STATE_TMP" 2>/dev/null || true
+	sync_cron_remove
+}
+
+sync_cron_remove() {
+	[ -f "$CRON_FILE" ] || return 0
+	grep -q "$CRON_MARK" "$CRON_FILE" 2>/dev/null || return 0
+	local tmp="${CRON_FILE}.zwrt.$$"
+	grep -v "$CRON_MARK" "$CRON_FILE" > "$tmp" 2>/dev/null || true
+	mv "$tmp" "$CRON_FILE"
+	[ -z "$SR" ] && [ -x /etc/init.d/cron ] && /etc/init.d/cron reload >/dev/null 2>&1 || true
+}
+
+sync_cron() {
+	read_global
+	local need=0
+	if [ "$ENABLED" = "1" ]; then
+		while IFS="$(printf '\t')" read -r mac en blk dn up sen ss se sd qm qp; do
+			[ -n "$mac" ] || continue
+			[ "$en" = "1" ] || continue
+			if [ "$sen" = "1" ] || [ "${qm:-0}" -gt 0 ]; then
+				need=1
+				break
+			fi
+		done <<EOF
+$(list_devices)
+EOF
+	fi
+	if [ "$need" = "1" ]; then
+		mkdir -p "$(dirname "$CRON_FILE")"
+		touch "$CRON_FILE"
+		if ! grep -q "$CRON_MARK" "$CRON_FILE" 2>/dev/null; then
+			echo "* * * * * /usr/sbin/zwrt-behav tick >/dev/null 2>&1 $CRON_MARK" >> "$CRON_FILE"
+			[ -z "$SR" ] && [ -x /etc/init.d/cron ] && /etc/init.d/cron reload >/dev/null 2>&1 || true
+		fi
+	else
+		sync_cron_remove
+	fi
+}
+
+apply_rules() {
+	local now_hm="${1:-$(date +%H:%M)}"
+	local now_dow="${2:-$(date +%u)}"
+	local today="${3:-$(date +%Y-%m-%d)}"
+	local this_month="${today%-*}"
+
+	read_global
+	if [ "$ENABLED" != "1" ]; then
+		stop_rules
+		return 0
+	fi
+
+	local nft_file="$NFT_DUMP_OUT"
+	local tc_file="$TC_LOG_OUT"
+	local state_file="$STATE_TMP"
+	: > "$tc_file"
+	: > "$state_file"
+
+	local blocked_list=""
+	local counter_defs=""
+	local fwd_rules=""
+	local post_rules=""
+	local class_id=10
+	local has_dl_limit=0
+	local has_any_rule=0
+
+	while IFS="$(printf '\t')" read -r mac en blk dn up sen ss se sd qm qp; do
+		[ -n "$mac" ] || continue
+		[ "$en" = "1" ] || continue
+		has_any_rule=1
+
+		local hex ip pkey old_pkey old_bytes old_last cur_nft delta new_bytes reason=""
+		hex=$(mac_hex "$mac")
+		ip=$(resolve_mac_ip "$mac")
+		[ "$qp" = "monthly" ] && pkey="$this_month" || pkey="$today"
+
+		old_pkey=$(get_usage_entry "$mac" 2)
+		old_bytes=$(get_usage_entry "$mac" 3)
+		old_last=$(get_usage_entry "$mac" 4)
+		[ -n "$old_bytes" ] || old_bytes=0
+		[ -n "$old_last" ] || old_last=0
+		cur_nft=$(read_nft_counter_bytes "$hex")
+		[ -n "$cur_nft" ] || cur_nft=0
+
+		if [ "$old_pkey" != "$pkey" ]; then
+			old_bytes=0
+			old_last=0
+		fi
+		if [ "$cur_nft" -ge "$old_last" ]; then
+			delta=$(( cur_nft - old_last ))
+		else
+			delta="$cur_nft"
+		fi
+		new_bytes=$(( old_bytes + delta ))
+		# Since table will be flushed and reloaded below, next counter starts at 0
+		save_usage_line "$mac" "$pkey" "$new_bytes" 0
+
+		if [ "$blk" = "1" ]; then
+			reason="manual"
+		elif [ "$sen" = "1" ] && day_matches "$now_dow" "$sd" && in_window "$now_hm" "$ss" "$se"; then
+			reason="schedule"
+		elif [ "${qm:-0}" -gt 0 ]; then
+			local q_bytes=$(( qm * 1048576 ))
+			if [ "$new_bytes" -ge "$q_bytes" ]; then
+				reason="quota"
+			fi
+		fi
+
+		if [ -n "$reason" ]; then
+			blocked_list="${blocked_list:+${blocked_list}, }${mac}"
+		fi
+
+		counter_defs="${counter_defs}	counter cnt_${hex} {}
+"
+		fwd_rules="${fwd_rules}		ether saddr ${mac} counter name cnt_${hex}
+"
+		if [ -n "$ip" ]; then
+			fwd_rules="${fwd_rules}		ip daddr ${ip} counter name cnt_${hex}
+"
+		fi
+
+		if [ -z "$reason" ] && [ "${up:-0}" -gt 0 ]; then
+			local up_kB=$(( (up + 7) / 8 ))
+			[ "$up_kB" -lt 1 ] && up_kB=1
+			local burst=$(( up_kB * 2 ))
+			[ "$burst" -lt 16 ] && burst=16
+			fwd_rules="${fwd_rules}		iifname \"${LAN_DEV}\" ether saddr ${mac} limit rate over ${up_kB} kbytes/second burst ${burst} kbytes drop
+"
+		fi
+
+		if [ -z "$reason" ] && [ "${dn:-0}" -gt 0 ]; then
+			has_dl_limit=1
+			class_id=$(( class_id + 1 ))
+			local mark_hex
+			mark_hex=$(printf '0x%x' "$class_id")
+			if [ -n "$ip" ]; then
+				post_rules="${post_rules}		oifname \"${LAN_DEV}\" ip daddr ${ip} meta mark set ${mark_hex}
+"
+			fi
+			post_rules="${post_rules}		oifname \"${LAN_DEV}\" ether daddr ${mac} meta mark set ${mark_hex}
+"
+			printf '%s\t%s\t%s\n' "$class_id" "$dn" "$mac" >> "$tc_file"
+		fi
+
+		printf '%s\t%s\t%s\t%s\n' "$mac" "${reason:-none}" "$new_bytes" "${ip:-}" >> "$state_file"
+	done <<EOF
+$(list_devices)
+EOF
+
+	if [ "$has_any_rule" = "0" ]; then
+		stop_rules
+		return 0
+	fi
+
+	{
+		echo "table inet zwrt_behav"
+		echo "delete table inet zwrt_behav"
+		echo "table inet zwrt_behav {"
+		printf '%s' "$counter_defs"
+		if [ -n "$blocked_list" ]; then
+			echo "	set blocked_macs {"
+			echo "		type ether_addr"
+			echo "		elements = { ${blocked_list} }"
+			echo "	}"
+		fi
+		echo "	chain forward {"
+		echo "		type filter hook forward priority filter - 5; policy accept;"
+		if [ -n "$blocked_list" ]; then
+			echo "		ether saddr @blocked_macs counter drop"
+			echo "		ether daddr @blocked_macs counter drop"
+		fi
+		printf '%s' "$fwd_rules"
+		echo "	}"
+		if [ -n "$post_rules" ]; then
+			echo "	chain postrouting {"
+			echo "		type filter hook postrouting priority mangle; policy accept;"
+			printf '%s' "$post_rules"
+			echo "	}"
+		fi
+		echo "}"
+	} > "$nft_file"
+
+	if [ -z "$SR" ]; then
+		if command -v nft >/dev/null 2>&1; then
+			nft 'add table inet zwrt_behav' >/dev/null 2>&1 || true
+			nft -f "$nft_file" >/dev/null 2>&1 || log "nft apply failed"
+		fi
+		if command -v tc >/dev/null 2>&1; then
+			tc qdisc del dev "$LAN_DEV" root >/dev/null 2>&1 || true
+			if [ "$has_dl_limit" = "1" ]; then
+				local total_kbit=$(( TOTAL_DL * 1000 ))
+				[ "$total_kbit" -lt 10000 ] && total_kbit=1000000
+				tc qdisc add dev "$LAN_DEV" root handle 1: htb default 999 2>/dev/null || true
+				tc class add dev "$LAN_DEV" parent 1: classid 1:1 htb rate "${total_kbit}kbit" ceil "${total_kbit}kbit" 2>/dev/null || true
+				tc class add dev "$LAN_DEV" parent 1:1 classid 1:999 htb rate "${total_kbit}kbit" ceil "${total_kbit}kbit" 2>/dev/null || true
+				tc qdisc add dev "$LAN_DEV" parent 1:999 fq_codel 2>/dev/null || true
+				while IFS="$(printf '\t')" read -r cid dkbit _m; do
+					[ -n "$cid" ] || continue
+					tc class add dev "$LAN_DEV" parent 1:1 classid "1:${cid}" htb rate "${dkbit}kbit" ceil "${dkbit}kbit" 2>/dev/null || true
+					tc qdisc add dev "$LAN_DEV" parent "1:${cid}" fq_codel 2>/dev/null || true
+					tc filter add dev "$LAN_DEV" parent 1: protocol all prio 1 handle "$cid" fw flowid "1:${cid}" 2>/dev/null || true
+				done < "$tc_file"
+			fi
+		fi
+	fi
+}
+
+case "${1:-apply}" in
+	apply|tick) shift || true; apply_rules "${1:-}" "${2:-}" "${3:-}" ;;
+	stop) stop_rules ;;
+	sync-cron) sync_cron ;;
+	reset-quota) shift || true; reset_quota "${1:-all}" ;;
+	*) echo "Usage: $0 {apply|tick [HH:MM] [DOW] [YYYY-MM-DD]|stop|sync-cron|reset-quota [mac|all]}" >&2; exit 2 ;;
+esac

@@ -1,0 +1,58 @@
+name: ZWRT Behav CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  UCODE_REV: aabdeb4f5060c91c5929bf6d7af745c6aabf5ec5
+
+jobs:
+  verify:
+    name: Verify JS, shell, CSS & ucode runtime
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore cached ucode interpreter
+        id: ucode-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/ci-ucode
+          key: ci-ucode-fs-v1-ubuntu2404-${{ env.UCODE_REV }}
+
+      - name: Install build prerequisites (on cache miss)
+        if: ${{ steps.ucode-cache.outputs.cache-hit != 'true' }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cmake libjson-c-dev
+
+      - name: Build pinned ucode + fs module (on cache miss)
+        if: ${{ steps.ucode-cache.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ucode-source" /tmp/ci-ucode
+          curl -fsSL --retry 3 "https://github.com/ucode-lang/ucode/archive/${UCODE_REV}.tar.gz" |
+            tar -xz -C "$RUNNER_TEMP/ucode-source" --strip-components=1
+          cmake -S "$RUNNER_TEMP/ucode-source" -B "$RUNNER_TEMP/ucode-build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_BUILD_RPATH='$ORIGIN' \
+            -DFS_SUPPORT=ON \
+            -DMATH_SUPPORT=ON \
+            -DRTNL_SUPPORT=OFF -DNL80211_SUPPORT=OFF -DUBUS_SUPPORT=OFF -DUCI_SUPPORT=OFF -DULOOP_SUPPORT=OFF -DRESOLV_SUPPORT=OFF -DSTRUCT_SUPPORT=OFF
+          cmake --build "$RUNNER_TEMP/ucode-build" --target ucode fs_lib -j"$(nproc)"
+          install -m 0755 "$RUNNER_TEMP/ucode-build/ucode" /tmp/ci-ucode/ucode
+          cp -a "$RUNNER_TEMP/ucode-build"/libucode.so* /tmp/ci-ucode/
+          cp -a "$RUNNER_TEMP/ucode-build/fs.so" /tmp/ci-ucode/
+
+      - name: Run ZWRT Behav test suite
+        env:
+          UCODE_TEST_BIN: /tmp/ci-ucode/ucode
+          UCODE_LIB_DIR: /tmp/ci-ucode
+          LD_LIBRARY_PATH: /tmp/ci-ucode
+        run: python3 -m unittest discover -s tests -p "test_*.py" -v

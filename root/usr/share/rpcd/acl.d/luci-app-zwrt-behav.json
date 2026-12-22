@@ -1,0 +1,15 @@
+{
+	"luci-app-zwrt-behav": {
+		"description": "Grant access to ZWRT Client Behavior, Rate Limit & Quota Control",
+		"read": {
+			"ubus": {
+				"luci.zwrt_behav": [ "overview" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.zwrt_behav": [ "save_global", "save_device", "delete_device", "toggle_block", "reset_quota" ]
+			}
+		}
+	}
+}

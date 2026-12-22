@@ -1,0 +1,13 @@
+{
+	"admin/network/zwrt-behav": {
+		"title": "终端限速与管控",
+		"order": 35,
+		"action": {
+			"type": "view",
+			"path": "zwrt-behav/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-zwrt-behav" ]
+		}
+	}
+}

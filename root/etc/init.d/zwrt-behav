@@ -1,0 +1,23 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: MIT
+# ZWRT Client Behavior, Rate Limit & Quota — trigger-only procd service
+
+START=92
+USE_PROCD=1
+
+start_service() {
+	/usr/sbin/zwrt-behav sync-cron >/dev/null 2>&1 || true
+	/usr/sbin/zwrt-behav apply >/dev/null 2>&1 || true
+}
+
+stop_service() {
+	/usr/sbin/zwrt-behav stop >/dev/null 2>&1 || true
+}
+
+reload_service() {
+	start_service
+}
+
+service_triggers() {
+	procd_add_reload_trigger "zwrt_behav" "firewall"
+}
