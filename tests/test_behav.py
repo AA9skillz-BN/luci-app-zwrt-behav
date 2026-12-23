@@ -43,6 +43,11 @@ class ZwrtBehavTests(unittest.TestCase):
         ov_js = (ROOT / "htdocs/luci-static/resources/view/zwrt-behav/overview.js").read_text(encoding="utf-8")
         for tok in ("?v=1.1.0", "computeHourMask", "toggleScheduleHour", "buildQuotaRingSvg", "zb-gantt-panel"):
             self.assertIn(tok, ov_js)
+        # Important #5: paintGantt must sort by persisted sched_enabled (never pendingSched), and clear pendingSched on modal save/delete
+        self.assertNotIn("pendingSched[a.mac] ? pendingSched[a.mac].sched_enabled", ov_js)
+        self.assertGreaterEqual(ov_js.count("delete pendingSched["), 4, "must clear pendingSched on save, undo, modal save & delete")
+        # Important #6: no negative margin on .zb-g-row.is-dirty inside overflow-x scroll container
+        self.assertNotRegex(css, r"\.zb-g-row\.is-dirty\s*\{[^}]*margin:\s*-")
 
         if NODE:
             js_res = subprocess.run(

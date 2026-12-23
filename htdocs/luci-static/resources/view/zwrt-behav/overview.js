@@ -394,6 +394,7 @@ return view.extend({
 							return;
 						}
 						ui.hideModal();
+						delete pendingSched[mac];
 						if (window.zwToast) window.zwToast('终端管控策略已写入 nftables / tc', 'ok');
 						reload();
 					});
@@ -516,8 +517,8 @@ return view.extend({
 			var nowPct = (((clk.hour * 60 + clk.minute) / 1440) * 100).toFixed(2);
 			var managed = allDevs.filter(function(d) { return d.managed; });
 			managed.sort(function(a, b) {
-				var aOn = (pendingSched[a.mac] ? pendingSched[a.mac].sched_enabled : a.sched_enabled) ? 1 : 0;
-				var bOn = (pendingSched[b.mac] ? pendingSched[b.mac].sched_enabled : b.sched_enabled) ? 1 : 0;
+				var aOn = a.sched_enabled ? 1 : 0;
+				var bOn = b.sched_enabled ? 1 : 0;
 				if (aOn !== bOn) return bOn - aOn;
 				return (a.name || '').localeCompare(b.name || '');
 			});
@@ -778,6 +779,7 @@ return view.extend({
 						'class': 'btn',
 						'click': function() {
 							callDeleteDevice(d.mac).then(function() {
+								delete pendingSched[d.mac];
 								if (window.zwToast) window.zwToast('已移除该设备的管控策略', 'ok');
 								reload();
 							});

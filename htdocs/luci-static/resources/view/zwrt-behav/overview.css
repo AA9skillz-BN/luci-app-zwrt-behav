@@ -406,6 +406,8 @@ html.dark .zb-gantt-panel {
 	grid-template-columns: 152px minmax(0, 1fr);
 	align-items: center;
 	gap: 12px;
+	padding: 4px 8px;
+	border-radius: 10px;
 }
 
 .zb-g-row.is-ruler {
@@ -415,9 +417,6 @@ html.dark .zb-gantt-panel {
 }
 
 .zb-g-row.is-dirty {
-	padding: 6px 8px;
-	margin: -6px -8px;
-	border-radius: 10px;
 	background: color-mix(in srgb, var(--zw-accent, #2563eb) 6%, transparent);
 }
 
