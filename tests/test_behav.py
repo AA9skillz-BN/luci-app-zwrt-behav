@@ -19,7 +19,7 @@ class ZwrtBehavTests(unittest.TestCase):
     def test_package_layout_contracts_and_syntax(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertIn("PKG_NAME:=luci-app-zwrt-behav", makefile)
-        self.assertIn("PKG_VERSION:=1.0.0", makefile)
+        self.assertIn("PKG_VERSION:=1.1.0", makefile)
         self.assertIn("PKGARCH:=all", makefile)
         self.assertNotIn("$$f", makefile)
 
@@ -27,6 +27,8 @@ class ZwrtBehavTests(unittest.TestCase):
         clean_css = re.sub(r"/\*[\s\S]*?\*/", "", css)
         self.assertEqual(clean_css.count("{"), clean_css.count("}"))
         self.assertIn(':root[data-theme="dark"] .zb-card', css)
+        for tok in (".zb-gantt-panel", ".zb-g-cell.is-block", ".zb-qring", ".zb-htb-bar", "prefers-reduced-motion", 'html[data-aurora-motion="off"]'):
+            self.assertIn(tok, css)
 
         for sh_rel in ("root/usr/sbin/zwrt-behav", "root/etc/init.d/zwrt-behav"):
             res = subprocess.run(["sh", "-n", str(ROOT / sh_rel)], capture_output=True, text=True)
@@ -35,6 +37,12 @@ class ZwrtBehavTests(unittest.TestCase):
         uc = (ROOT / "root/usr/share/rpcd/ucode/zwrt-behav.uc").read_text(encoding="utf-8")
         self.assertNotIn("(?:", uc)
         self.assertNotIn("/\\x00/", uc)
+        self.assertIn("version: '1.1.0'", uc)
+        self.assertIn("server_time", uc)
+
+        ov_js = (ROOT / "htdocs/luci-static/resources/view/zwrt-behav/overview.js").read_text(encoding="utf-8")
+        for tok in ("?v=1.1.0", "computeHourMask", "toggleScheduleHour", "buildQuotaRingSvg", "zb-gantt-panel"):
+            self.assertIn(tok, ov_js)
 
         if NODE:
             js_res = subprocess.run(
@@ -198,9 +206,16 @@ print(sprintf('%J\\n', {{ o1, bad, s1, o2, b1, d1 }}));
             if UCODE_LIB:
                 cmd += ["-L", UCODE_LIB]
             cmd.append(str(harness))
-            res = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, ZWRT_BEHAV_SYSROOT=str(sr)))
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                env=dict(os.environ, ZWRT_BEHAV_SYSROOT=str(sr), ZWRT_BEHAV_MOCK_TIME="01:30:1"),
+            )
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             out = json.loads(res.stdout)
+            self.assertEqual(out["o1"]["version"], "1.1.0")
+            self.assertEqual(out["o1"]["server_time"], {"hhmm": "01:30", "hour": 1, "minute": 30, "dow": 1})
             self.assertEqual(out["o1"]["devices"][0]["name"], "主力平板")
             self.assertFalse(out["bad"]["ok"])
             self.assertTrue(out["s1"]["ok"])
@@ -208,6 +223,86 @@ print(sprintf('%J\\n', {{ o1, bad, s1, o2, b1, d1 }}));
             self.assertEqual(out["o2"]["devices"][0]["down_kbps"], 20000)
             self.assertTrue(out["b1"]["blocked"])
             self.assertTrue(out["d1"]["ok"])
+
+    @unittest.skipUnless(NODE, "node runtime required")
+    def test_gantt_schedule_and_quota_ring_in_node(self):
+        script = f"""
+const fs = require('fs');
+const assert = require('assert');
+const src = fs.readFileSync('{ROOT / "htdocs/luci-static/resources/view/zwrt-behav/overview.js"}', 'utf8');
+const view = {{ extend: (o) => o }};
+const rpc = {{ declare: () => () => Promise.resolve({{}}) }};
+const ui = {{}};
+const mod = new Function('view', 'rpc', 'ui', src)(view, rpc, ui);
+
+assert.strictEqual(typeof mod.parseHHMM, 'function');
+assert.strictEqual(typeof mod.computeHourMask, 'function');
+assert.strictEqual(typeof mod.toggleScheduleHour, 'function');
+assert.strictEqual(typeof mod.buildQuotaRingSvg, 'function');
+
+// 1. computeHourMask: daytime, cross-midnight, disabled, empty
+const mDay = mod.computeHourMask('09:00', '17:00', true);
+assert.strictEqual(mDay.length, 24);
+assert.strictEqual(mDay[8], false);
+assert.strictEqual(mDay[9], true);
+assert.strictEqual(mDay[16], true);
+assert.strictEqual(mDay[17], false);
+
+const mCross = mod.computeHourMask('23:00', '07:00', true);
+assert.strictEqual(mCross[22], false);
+assert.strictEqual(mCross[23], true);
+assert.strictEqual(mCross[0], true);
+assert.strictEqual(mCross[6], true);
+assert.strictEqual(mCross[7], false);
+
+assert.ok(mod.computeHourMask('23:00', '07:00', false).every(x => x === false));
+assert.ok(mod.computeHourMask('00:00', '00:00', true).every(x => x === false));
+
+// 2. toggleScheduleHour: enable from off, expand/shrink across midnight, disable last hour
+const tNew = mod.toggleScheduleHour(false, '23:00', '07:00', 22);
+assert.deepStrictEqual(tNew, {{ sched_enabled: true, sched_start: '22:00', sched_end: '23:00', clamped_24h: false }});
+
+const tExp = mod.toggleScheduleHour(true, '23:00', '07:00', 22);
+assert.deepStrictEqual(tExp, {{ sched_enabled: true, sched_start: '22:00', sched_end: '07:00', clamped_24h: false }});
+
+const tShrink = mod.toggleScheduleHour(true, '23:00', '07:00', 6);
+assert.deepStrictEqual(tShrink, {{ sched_enabled: true, sched_start: '23:00', sched_end: '06:00', clamped_24h: false }});
+
+const tOff = mod.toggleScheduleHour(true, '22:00', '23:00', 22);
+assert.strictEqual(tOff.sched_enabled, false);
+assert.strictEqual(tOff.clamped_24h, false);
+
+// Review Focus #2: 24th-hour clamp prevents start == end
+const tClamp = mod.toggleScheduleHour(true, '23:00', '22:00', 22);
+assert.strictEqual(tClamp.clamped_24h, true);
+assert.strictEqual(tClamp.sched_enabled, true);
+assert.strictEqual(tClamp.sched_start, '23:00');
+assert.strictEqual(tClamp.sched_end, '22:00');
+
+// Middle split & external bridge preserve valid HH:MM != HH:MM
+const tMid = mod.toggleScheduleHour(true, '22:00', '06:00', 1);
+assert.strictEqual(tMid.sched_enabled, true);
+assert.notStrictEqual(tMid.sched_start, tMid.sched_end);
+const tExt = mod.toggleScheduleHour(true, '22:00', '02:00', 5);
+assert.strictEqual(tExt.sched_enabled, true);
+assert.strictEqual(tExt.sched_start, '22:00');
+assert.strictEqual(tExt.sched_end, '06:00');
+
+// 3. buildQuotaRingSvg: 0%, 50%, 80%, 100%, zero NaN
+const r0 = mod.buildQuotaRingSvg(0, 1024, 'daily');
+const r50 = mod.buildQuotaRingSvg(512 * 1048576, 1024, 'daily');
+const r80 = mod.buildQuotaRingSvg(820 * 1048576, 1024, 'daily');
+const r100 = mod.buildQuotaRingSvg(1500 * 1048576, 1024, 'monthly');
+assert.ok(r0.includes('<svg') && r0.includes('0%') && !r0.includes('NaN'));
+assert.ok(r50.includes('is-ok') && r50.includes('50%'));
+assert.ok(r80.includes('is-warn') && r80.includes('80%'));
+assert.ok(r100.includes('is-bad') && r100.includes('100%'));
+
+console.log('BEHAV_VIZ_OK');
+"""
+        res = subprocess.run([NODE, "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("BEHAV_VIZ_OK", res.stdout)
 
 
 if __name__ == "__main__":

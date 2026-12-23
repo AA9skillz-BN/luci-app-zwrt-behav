@@ -82,7 +82,164 @@ function reasonBadge(reason) {
 	return { cls: 'is-ok', text: '放行中' };
 }
 
+function escHtml(s) {
+	return String(s == null ? '' : s)
+		.replace(/&/g, '&amp;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;')
+		.replace(/"/g, '&quot;')
+		.replace(/'/g, '&#39;');
+}
+
+function pad2(n) {
+	n = Math.max(0, Math.floor(Number(n || 0)));
+	return n < 10 ? ('0' + n) : String(n);
+}
+
+function parseHHMM(s) {
+	var m = String(s || '').match(/^(\d{2}):(\d{2})$/);
+	if (!m) return 0;
+	var h = Number(m[1]);
+	var mn = Number(m[2]);
+	if (h < 0 || h > 23 || mn < 0 || mn > 59) return 0;
+	return h * 60 + mn;
+}
+
+function computeHourMask(startHHMM, endHHMM, enabled) {
+	var mask = [];
+	for (var h = 0; h < 24; h++) mask.push(false);
+	if (!enabled) return mask;
+	var sMin = parseHHMM(startHHMM);
+	var eMin = parseHHMM(endHHMM);
+	if (sMin === eMin) return mask;
+	for (var i = 0; i < 24; i++) {
+		var mid = i * 60 + 30;
+		mask[i] = (sMin < eMin) ? (mid >= sMin && mid < eMin) : (mid >= sMin || mid < eMin);
+	}
+	return mask;
+}
+
+function findCircularRuns(mask) {
+	var runs = [];
+	var anyFalse = -1;
+	for (var i = 0; i < 24; i++) {
+		if (!mask[i]) { anyFalse = i; break; }
+	}
+	if (anyFalse === -1) return [ { start: 0, len: 24 } ];
+	var inRun = false;
+	var rStart = 0;
+	var rLen = 0;
+	for (var step = 0; step < 24; step++) {
+		var h = (anyFalse + step) % 24;
+		if (mask[h]) {
+			if (!inRun) { inRun = true; rStart = h; rLen = 1; }
+			else rLen++;
+		} else if (inRun) {
+			runs.push({ start: rStart, len: rLen });
+			inRun = false;
+		}
+	}
+	if (inRun) runs.push({ start: rStart, len: rLen });
+	return runs;
+}
+
+function toggleScheduleHour(curEnabled, curStart, curEnd, clickedHour) {
+	var h = ((Math.floor(Number(clickedHour || 0)) % 24) + 24) % 24;
+	var mask = computeHourMask(curStart, curEnd, !!curEnabled);
+	var curRuns = findCircularRuns(mask);
+
+	if (!curEnabled || curRuns.length === 0) {
+		return {
+			sched_enabled: true,
+			sched_start: pad2(h) + ':00',
+			sched_end: pad2((h + 1) % 24) + ':00',
+			clamped_24h: false
+		};
+	}
+
+	var wasOn = mask[h];
+	var next = mask.slice();
+	next[h] = !wasOn;
+	var runs = findCircularRuns(next);
+
+	if (runs.length === 0) {
+		return { sched_enabled: false, sched_start: curStart || '23:00', sched_end: curEnd || '07:00', clamped_24h: false };
+	}
+	if (runs.length === 1 && runs[0].len === 24) {
+		return { sched_enabled: true, sched_start: curStart, sched_end: curEnd, clamped_24h: true };
+	}
+	if (runs.length === 1) {
+		return {
+			sched_enabled: true,
+			sched_start: pad2(runs[0].start) + ':00',
+			sched_end: pad2((runs[0].start + runs[0].len) % 24) + ':00',
+			clamped_24h: false
+		};
+	}
+
+	if (!wasOn) {
+		var orig = curRuns[0];
+		var origStart = orig.start;
+		var origEnd = (orig.start + orig.len) % 24;
+		var distAfterEnd = (h - origEnd + 24) % 24;
+		var distBeforeStart = (origStart - h + 24) % 24;
+		var newStart, newLen;
+		if (distAfterEnd < distBeforeStart) {
+			newStart = origStart;
+			newLen = orig.len + distAfterEnd + 1;
+		} else {
+			newStart = h;
+			newLen = orig.len + distBeforeStart;
+		}
+		if (newLen >= 24) {
+			return { sched_enabled: true, sched_start: curStart, sched_end: curEnd, clamped_24h: true };
+		}
+		return {
+			sched_enabled: true,
+			sched_start: pad2(newStart) + ':00',
+			sched_end: pad2((newStart + newLen) % 24) + ':00',
+			clamped_24h: false
+		};
+	}
+
+	var best = runs[0];
+	for (var r = 1; r < runs.length; r++) {
+		if (runs[r].len > best.len) best = runs[r];
+	}
+	return {
+		sched_enabled: true,
+		sched_start: pad2(best.start) + ':00',
+		sched_end: pad2((best.start + best.len) % 24) + ':00',
+		clamped_24h: false
+	};
+}
+
+function buildQuotaRingSvg(usedBytes, quotaMb, period) {
+	var totalBytes = Math.max(0, Number(quotaMb || 0)) * 1048576;
+	var used = Math.max(0, Number(usedBytes || 0));
+	var pct = totalBytes > 0 ? Math.min(100, Math.round((used / totalBytes) * 100)) : 0;
+	var tone = pct >= 90 ? 'is-bad' : (pct >= 75 ? 'is-warn' : 'is-ok');
+	var r = 17;
+	var C = 2 * Math.PI * r;
+	var dash = (pct / 100) * C;
+	var gap = Math.max(0, C - dash);
+	var pLbl = period === 'monthly' ? '月配额' : '日配额';
+	var aria = pLbl + ' 已用 ' + fmtBytes(used) + ' / ' + (quotaMb / 1024).toFixed(1) + ' GB (' + pct + '%)';
+
+	return '<svg class="zb-qring ' + tone + '" viewBox="0 0 44 44" width="44" height="44" role="img" aria-label="' + escHtml(aria) + '">' +
+		'<circle class="zb-qring-track" cx="22" cy="22" r="' + r + '" fill="none" stroke-width="4.2"/>' +
+		'<circle class="zb-qring-arc" cx="22" cy="22" r="' + r + '" fill="none" stroke-width="4.2" stroke-linecap="round" ' +
+		'stroke-dasharray="' + dash.toFixed(2) + ' ' + gap.toFixed(2) + '" transform="rotate(-90 22 22)"/>' +
+		'<text class="zb-qring-txt" x="22" y="25.5" text-anchor="middle">' + pct + '%</text>' +
+		'</svg>';
+}
+
 return view.extend({
+	parseHHMM: parseHHMM,
+	computeHourMask: computeHourMask,
+	toggleScheduleHour: toggleScheduleHour,
+	buildQuotaRingSvg: buildQuotaRingSvg,
+
 	load: function() {
 		return callOverview().catch(function() { return { ok: false, global: {}, devices: [] }; });
 	},
@@ -92,16 +249,19 @@ return view.extend({
 			var link = document.createElement('link');
 			link.id = 'zwrt-behav-css';
 			link.rel = 'stylesheet';
-			link.href = L.resource('view/zwrt-behav/overview.css') + '?v=1.0.0';
+			link.href = L.resource('view/zwrt-behav/overview.css') + '?v=1.1.0';
 			document.head.appendChild(link);
 		}
 
 		var state = initial || { global: { enabled: true, lan_dev: 'br-lan', total_dl_mbps: 1000 }, devices: [] };
 		var filter = 'all';
 		var search = '';
+		var pendingSched = {};
+		var ganttExpanded = false;
 
 		var root = E('div', { 'class': 'zb-page' });
 		var kpiHost = E('section', { 'class': 'zb-kpis' });
+		var ganttHost = E('section', { 'class': 'zb-gantt-panel' });
 		var listHost = E('section', { 'class': 'zb-list' });
 
 		function reload() {
@@ -143,6 +303,40 @@ return view.extend({
 				}, '周' + w.lbl);
 				return btn;
 			});
+
+			var modalGantt = E('div', { 'class': 'zb-modal-gantt' });
+			function paintModalGantt() {
+				var mask = computeHourMask((sStart.value || '23:00').slice(0, 5), (sEnd.value || '07:00').slice(0, 5), !!schedCb.checked);
+				modalGantt.innerHTML = '';
+				for (var mh = 0; mh < 24; mh++) {
+					(function(hr) {
+						var on = mask[hr];
+						modalGantt.appendChild(E('button', {
+							'type': 'button',
+							'class': 'zb-g-cell ' + (on ? 'is-block' : 'is-allow'),
+							'aria-pressed': on ? 'true' : 'false',
+							'aria-label': pad2(hr) + ':00–' + pad2((hr + 1) % 24) + ':00 ' + (on ? '断网' : '放行'),
+							'title': pad2(hr) + ':00',
+							'click': function() {
+								var res = toggleScheduleHour(!!schedCb.checked, (sStart.value || '23:00').slice(0, 5), (sEnd.value || '07:00').slice(0, 5), hr);
+								if (res.clamped_24h) {
+									msgEl.textContent = '分时段计划最多覆盖 23 小时；全天断网请勾选「立即手动禁止此设备联网」';
+									return;
+								}
+								msgEl.textContent = '';
+								schedCb.checked = !!res.sched_enabled;
+								sStart.value = res.sched_start;
+								sEnd.value = res.sched_end;
+								paintModalGantt();
+							}
+						}, (hr % 6 === 0) ? pad2(hr) : ''));
+					})(mh);
+				}
+			}
+			schedCb.addEventListener('change', paintModalGantt);
+			sStart.addEventListener('input', paintModalGantt);
+			sEnd.addEventListener('input', paintModalGantt);
+			paintModalGantt();
 
 			var quotaGbInp = E('input', { 'type': 'number', 'class': 'cbi-input-text', 'min': '0', 'max': '10000', 'step': '0.5', 'value': String(dev.quota_mb ? +(dev.quota_mb / 1024).toFixed(2) : 0) });
 			var periodSel = E('select', { 'class': 'cbi-input-select' }, [
@@ -222,11 +416,12 @@ return view.extend({
 					]),
 					E('label', { 'class': 'cbi-checkbox' }, [ blkCb, E('span', {}, '立即手动禁止此设备联网') ]),
 					E('div', { 'class': 'zb-subcard' }, [
-						E('label', { 'class': 'cbi-checkbox' }, [ schedCb, E('span', {}, '启用分时段断网计划（支持跨午夜）') ]),
+						E('label', { 'class': 'cbi-checkbox' }, [ schedCb, E('span', {}, '启用分时段断网计划（支持跨午夜，可点击下方小时格快选）') ]),
 						E('div', { 'class': 'zb-grid-2' }, [
 							E('div', { 'class': 'zb-field' }, [ E('label', {}, '开始断网'), sStart ]),
 							E('div', { 'class': 'zb-field' }, [ E('label', {}, '恢复联网'), sEnd ])
 						]),
+						modalGantt,
 						E('div', { 'class': 'zb-days' }, dayChips)
 					]),
 					E('div', { 'class': 'zb-subcard' }, [
@@ -295,6 +490,183 @@ return view.extend({
 			searchInp
 		]);
 
+		function getRouterClock() {
+			var st = state.server_time;
+			if (st && isFinite(Number(st.hour)) && isFinite(Number(st.minute))) {
+				return {
+					hhmm: st.hhmm || (pad2(st.hour) + ':' + pad2(st.minute)),
+					hour: Number(st.hour),
+					minute: Number(st.minute),
+					dow: Number(st.dow || 1)
+				};
+			}
+			var now = new Date();
+			var w = now.getDay();
+			return {
+				hhmm: pad2(now.getHours()) + ':' + pad2(now.getMinutes()),
+				hour: now.getHours(),
+				minute: now.getMinutes(),
+				dow: w === 0 ? 7 : w
+			};
+		}
+
+		function paintGantt(allDevs) {
+			ganttHost.innerHTML = '';
+			var clk = getRouterClock();
+			var nowPct = (((clk.hour * 60 + clk.minute) / 1440) * 100).toFixed(2);
+			var managed = allDevs.filter(function(d) { return d.managed; });
+			managed.sort(function(a, b) {
+				var aOn = (pendingSched[a.mac] ? pendingSched[a.mac].sched_enabled : a.sched_enabled) ? 1 : 0;
+				var bOn = (pendingSched[b.mac] ? pendingSched[b.mac].sched_enabled : b.sched_enabled) ? 1 : 0;
+				if (aOn !== bOn) return bOn - aOn;
+				return (a.name || '').localeCompare(b.name || '');
+			});
+
+			var headActs = [];
+			if (managed.length > 8) {
+				headActs.push(E('button', {
+					'type': 'button',
+					'class': 'btn',
+					'click': function() { ganttExpanded = !ganttExpanded; paintGantt(allDevs); }
+				}, ganttExpanded ? '收起列表' : ('展开全部 (' + managed.length + ')')));
+			}
+
+			ganttHost.appendChild(E('div', { 'class': 'zb-gantt-head' }, [
+				E('div', { 'class': 'zb-gantt-title-grp' }, [
+					E('h4', {}, '24 小时跨午夜断网时段甘特表'),
+					E('span', { 'class': 'zb-pill is-ok' }, '路由时钟 ' + clk.hhmm)
+				]),
+				E('div', { 'class': 'zb-gantt-legend' }, [
+					E('span', { 'class': 'zb-g-leg' }, [ E('i', { 'class': 'zb-g-sw is-block' }), '断网时段（点击小时格调整）' ]),
+					E('span', { 'class': 'zb-g-leg' }, [ E('i', { 'class': 'zb-g-sw is-allow' }), '放行' ]),
+					E('span', { 'class': 'zb-g-leg' }, [ E('i', { 'class': 'zb-g-sw is-now' }), '当前时刻' ])
+				].concat(headActs))
+			]));
+
+			if (!managed.length) {
+				ganttHost.appendChild(E('div', { 'class': 'zb-gantt-empty' }, [
+					E('span', {}, '暂无受控终端。为下方任意设备点击「设置管控」后即可在此按小时可视化编排跨午夜断网计划。'),
+					E('button', { 'type': 'button', 'class': 'btn', 'click': function() { openEditModal(null); } }, '+ 添加设备定时')
+				]));
+				return;
+			}
+
+			var shown = ganttExpanded ? managed : managed.slice(0, 8);
+			var scrollWrap = E('div', { 'class': 'zb-gantt-scroll' });
+			var table = E('div', { 'class': 'zb-gantt-table' });
+
+			// Ruler row
+			var rulerTrack = E('div', { 'class': 'zb-g-ruler-track' }, [
+				E('span', { 'style': 'left:0%' }, '00'),
+				E('span', { 'style': 'left:16.67%' }, '04'),
+				E('span', { 'style': 'left:33.33%' }, '08'),
+				E('span', { 'style': 'left:50%' }, '12'),
+				E('span', { 'style': 'left:66.67%' }, '16'),
+				E('span', { 'style': 'left:83.33%' }, '20'),
+				E('span', { 'style': 'left:100%' }, '24'),
+				E('i', { 'class': 'zb-g-now-tag', 'style': 'left:' + nowPct + '%' }, clk.hhmm)
+			]);
+			table.appendChild(E('div', { 'class': 'zb-g-row is-ruler' }, [
+				E('div', { 'class': 'zb-g-dev' }, '终端 / 断网窗口'),
+				rulerTrack
+			]));
+
+			shown.forEach(function(d) {
+				var draft = pendingSched[d.mac];
+				var curEn = draft ? draft.sched_enabled : !!d.sched_enabled;
+				var curS = draft ? draft.sched_start : (d.sched_start || '23:00');
+				var curE = draft ? draft.sched_end : (d.sched_end || '07:00');
+				var mask = computeHourMask(curS, curE, curEn);
+				var daysList = String(d.sched_days || '1,2,3,4,5,6,7').split(',');
+				var activeToday = daysList.indexOf(String(clk.dow)) >= 0;
+
+				var cells = [];
+				for (var h = 0; h < 24; h++) {
+					(function(hr) {
+						var on = mask[hr];
+						cells.push(E('button', {
+							'type': 'button',
+							'class': 'zb-g-cell ' + (on ? 'is-block' : 'is-allow') + (!activeToday && on ? ' is-offday' : ''),
+							'data-h': String(hr),
+							'aria-pressed': on ? 'true' : 'false',
+							'aria-label': (d.name || d.mac) + ' ' + pad2(hr) + ':00–' + pad2((hr + 1) % 24) + ':00 ' + (on ? '断网时段' : '放行'),
+							'title': pad2(hr) + ':00–' + pad2((hr + 1) % 24) + ':00 · 点击切换',
+							'click': function() {
+								var next = toggleScheduleHour(curEn, curS, curE, hr);
+								if (next.clamped_24h) {
+									if (window.zwToast)
+										window.zwToast('分时段计划最多覆盖 23 小时；全天断网请直接使用「一键断网」', 'info');
+									return;
+								}
+								pendingSched[d.mac] = {
+									sched_enabled: next.sched_enabled,
+									sched_start: next.sched_start,
+									sched_end: next.sched_end
+								};
+								paintGantt(allDevs);
+							}
+						}, ''));
+					})(h);
+				}
+
+				var track = E('div', { 'class': 'zb-g-track' }, cells.concat([
+					E('i', { 'class': 'zb-g-now-line', 'style': 'left:' + nowPct + '%', 'aria-hidden': 'true' })
+				]));
+
+				var devSubParts = [
+					E('span', { 'class': 'zb-g-win' }, curEn ? (curS + '–' + curE) : '未设定时')
+				];
+				if (curEn && !activeToday)
+					devSubParts.push(E('span', { 'class': 'zb-g-offday' }, '今日未生效'));
+
+				var devCol = E('div', { 'class': 'zb-g-dev' }, [
+					E('button', {
+						'type': 'button',
+						'class': 'zb-g-name-btn',
+						'click': function() { openEditModal(d); }
+					}, d.name || d.mac),
+					E('div', { 'class': 'zb-g-sub' }, devSubParts)
+				]);
+
+				var rowKids = [ devCol, track ];
+				if (draft) {
+					var saveDraftBtn = E('button', {
+						'type': 'button',
+						'class': 'btn cbi-button-apply zb-g-draft-btn',
+						'click': function() {
+							saveDraftBtn.disabled = true;
+							callSaveDevice(
+								d.mac, d.name || '', d.enabled !== false, !!d.blocked,
+								Number(d.down_kbps || 0), Number(d.up_kbps || 0),
+								!!draft.sched_enabled, draft.sched_start, draft.sched_end,
+								d.sched_days || '1,2,3,4,5,6,7', Number(d.quota_mb || 0), d.quota_period || 'daily'
+							).then(function(res) {
+								if (res && res.ok) {
+									delete pendingSched[d.mac];
+									if (window.zwToast) window.zwToast('已保存 ' + (d.name || d.mac) + ' 的断网时段计划', 'ok');
+									reload();
+								} else {
+									saveDraftBtn.disabled = false;
+									if (window.zwToast) window.zwToast('保存失败：' + ((res && res.error) || ''), 'error');
+								}
+							});
+						}
+					}, draft.sched_enabled ? ('保存 ' + draft.sched_start + '–' + draft.sched_end) : '保存(关闭定时)');
+					var undoBtn = E('button', {
+						'type': 'button',
+						'class': 'btn zb-g-draft-btn',
+						'click': function() { delete pendingSched[d.mac]; paintGantt(allDevs); }
+					}, '撤销');
+					rowKids.push(E('div', { 'class': 'zb-g-draft-bar' }, [ saveDraftBtn, undoBtn ]));
+				}
+
+				table.appendChild(E('div', { 'class': 'zb-g-row' + (draft ? ' is-dirty' : '') }, rowKids));
+			});
+
+			scrollWrap.appendChild(table);
+			ganttHost.appendChild(scrollWrap);
+		}
+
 		function paint() {
 			var devs = (state.devices || []).slice();
 			devs.sort(function(a, b) {
@@ -322,6 +694,8 @@ return view.extend({
 				]));
 			});
 
+			paintGantt(devs);
+
 			var visible = devs.filter(function(d) {
 				if (filter === 'managed' && !d.managed) return false;
 				if (filter === 'blocked' && (!d.block_reason || d.block_reason === 'none')) return false;
@@ -338,6 +712,8 @@ return view.extend({
 				return;
 			}
 
+			var totalDlKbps = Math.max(10000, Number((state.global && state.global.total_dl_mbps) || 1000) * 1000);
+
 			visible.forEach(function(d) {
 				var badge = reasonBadge(d.block_reason);
 				var qPct = (d.quota_mb > 0) ? Math.min(100, Math.round(((d.used_bytes || 0) / (d.quota_mb * 1048576)) * 100)) : 0;
@@ -348,6 +724,36 @@ return view.extend({
 					tags.push(E('span', { 'class': 'zb-tag' }, '定时断网 ' + d.sched_start + '–' + d.sched_end));
 				if (d.quota_mb > 0)
 					tags.push(E('span', { 'class': 'zb-tag' }, (d.quota_period === 'monthly' ? '月' : '日') + '配额 ' + fmtBytes(d.used_bytes) + ' / ' + (d.quota_mb / 1024).toFixed(1) + ' GB (' + qPct + '%)'));
+
+				var vizEls = [];
+				if (d.down_kbps > 0 || d.up_kbps > 0) {
+					var dlPct = d.down_kbps > 0 ? Math.max(4, Math.min(100, Math.round((d.down_kbps / totalDlKbps) * 100))) : 0;
+					var upBase = Math.max(10000, Math.round(totalDlKbps * 0.5));
+					var ulPct = d.up_kbps > 0 ? Math.max(4, Math.min(100, Math.round((d.up_kbps / upBase) * 100))) : 0;
+					var htbRows = [];
+					if (d.down_kbps > 0) {
+						htbRows.push(E('div', { 'class': 'zb-htb-row' }, [
+							E('span', { 'class': 'zb-htb-lbl' }, '↓ ' + fmtSpeed(d.down_kbps)),
+							E('div', { 'class': 'zb-htb-bar' }, [ E('i', { 'class': 'is-dl', 'style': 'width:' + dlPct + '%' }) ]),
+							E('span', { 'class': 'zb-htb-pct' }, dlPct + '%')
+						]));
+					}
+					if (d.up_kbps > 0) {
+						htbRows.push(E('div', { 'class': 'zb-htb-row' }, [
+							E('span', { 'class': 'zb-htb-lbl' }, '↑ ' + fmtSpeed(d.up_kbps)),
+							E('div', { 'class': 'zb-htb-bar' }, [ E('i', { 'class': 'is-ul', 'style': 'width:' + ulPct + '%' }) ]),
+							E('span', { 'class': 'zb-htb-pct' }, ulPct + '%')
+						]));
+					}
+					vizEls.push(E('div', { 'class': 'zb-htb-wrap' }, htbRows));
+				}
+
+				var ringEl = '';
+				if (d.quota_mb > 0) {
+					var ringHost = E('div', { 'class': 'zb-qring-box' });
+					ringHost.innerHTML = buildQuotaRingSvg(d.used_bytes, d.quota_mb, d.quota_period);
+					ringEl = ringHost;
+				}
 
 				var acts = [
 					E('button', {
@@ -392,15 +798,19 @@ return view.extend({
 							d.used_bytes > 0 ? E('span', {}, '已统计 ' + fmtBytes(d.used_bytes)) : ''
 						]),
 						tags.length ? E('div', { 'class': 'zb-tags' }, tags) : '',
-						d.quota_mb > 0 ? E('div', { 'class': 'zb-qbar' }, [ E('i', { 'style': 'width:' + qPct + '%', 'class': qPct >= 90 ? 'is-bad' : '' }) ]) : ''
+						vizEls.length ? E('div', { 'class': 'zb-viz-strip' }, vizEls) : ''
 					]),
-					E('div', { 'class': 'zb-card-acts' }, acts)
+					E('div', { 'class': 'zb-card-right' }, [
+						ringEl,
+						E('div', { 'class': 'zb-card-acts' }, acts)
+					])
 				]));
 			});
 		}
 
 		root.appendChild(header);
 		root.appendChild(kpiHost);
+		root.appendChild(ganttHost);
 		root.appendChild(toolbar);
 		root.appendChild(listHost);
 		paint();

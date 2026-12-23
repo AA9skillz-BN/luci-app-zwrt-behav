@@ -128,6 +128,24 @@ function readRuntimeState() {
 	return state;
 }
 
+function readServerTime() {
+	let mock = getenv('ZWRT_BEHAV_MOCK_TIME');
+	if (mock && match(mock, /^[0-9][0-9]:[0-9][0-9]:[1-7]$/)) {
+		let p = split(mock, ':');
+		let h = int(p[0]);
+		let m = int(p[1]);
+		let d = int(p[2]);
+		if (h >= 0 && h <= 23 && m >= 0 && m <= 59)
+			return { hhmm: sprintf('%02d:%02d', h, m), hour: h, minute: m, dow: d };
+	}
+	let lt = localtime();
+	let h = lt ? int(lt.hour || 0) : 0;
+	let m = lt ? int(lt.min || 0) : 0;
+	let w = lt ? int(lt.wday || 0) : 0;
+	let dow = (w == 0) ? 7 : w;
+	return { hhmm: sprintf('%02d:%02d', h, m), hour: h, minute: m, dow: dow };
+}
+
 const methods = {
 	overview: {
 		call: function() {
@@ -196,7 +214,7 @@ const methods = {
 				});
 			}
 
-			return { ok: true, version: '1.0.0', global, devices };
+			return { ok: true, version: '1.1.0', server_time: readServerTime(), global, devices };
 		}
 	},
 
