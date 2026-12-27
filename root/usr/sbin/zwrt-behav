@@ -275,8 +275,11 @@ persist_usage_if_due() {
 			printf '%s\n' "$now" > "$PERSIST_TS_FILE" 2>/dev/null || true
 			return 0
 		fi
-		last=$(cat "$PERSIST_TS_FILE" 2>/dev/null || echo 0)
-		if [ "$now" -gt 0 ] && [ $(( now - last )) -lt "$PERSIST_INTERVAL" ]; then
+		last=$(cat "$PERSIST_TS_FILE" 2>/dev/null || true)
+		case "$last" in
+			""|*[!0-9]*) last=0 ;;
+		esac
+		if [ "$now" -gt 0 ] && [ "$now" -ge "$last" ] && [ $(( now - last )) -lt "$PERSIST_INTERVAL" ]; then
 			return 0
 		fi
 	fi
@@ -449,13 +452,15 @@ apply_rules() {
 	local has_dl_limit=0
 	local has_any_rule=0
 	local period_changed=0
+	local seen_macs=" "
 
 	while IFS='|' read -r mac en blk dn up sen ss se sd qm qp sslots; do
 		[ -n "$mac" ] || continue
 		[ "$en" = "1" ] || continue
 		has_any_rule=1
+		seen_macs="${seen_macs}${mac} "
 
-		local hex ip ips6 pkey old_pkey old_bytes old_last cur_nft delta new_bytes reason="" prev_reason=""
+		local hex ip ips6 pkey old_pkey old_bytes old_last cur_nft new_bytes quota_over=0 reason="" prev_reason=""
 		hex=$(mac_hex "$mac")
 		ip=$(resolve_mac_ip "$mac")
 		ips6=$(resolve_mac_ips6 "$mac")
@@ -474,12 +479,15 @@ apply_rules() {
 			old_last=0
 			period_changed=1
 		fi
-		if [ "$cur_nft" -ge "$old_last" ]; then
-			delta=$(( cur_nft - old_last ))
-		else
-			delta="$cur_nft"
-		fi
-		new_bytes=$(( old_bytes + delta ))
+		# Use awk IEEE-754 double (exact to 2^53 bytes) to avoid 32-bit shell overflow at >=2048 MB quotas
+		read -r new_bytes quota_over <<EOF_Q
+$(awk -v ob="$old_bytes" -v ol="$old_last" -v cn="$cur_nft" -v qm="${qm:-0}" 'BEGIN {
+	delta = (cn >= ol) ? (cn - ol) : cn
+	nb = ob + delta
+	over = (qm > 0 && nb >= qm * 1048576) ? 1 : 0
+	printf "%.0f %d\n", nb, over
+}')
+EOF_Q
 
 		# Stage both usage snapshots; commit only after nft apply outcome is known
 		printf '%s\t%s\t%s\t%s\n' "$mac" "$pkey" "$new_bytes" "$cur_nft" >> "$usage_keep"
@@ -489,11 +497,8 @@ apply_rules() {
 			reason="manual"
 		elif [ "$sen" = "1" ] && in_any_slot "$now_hm" "$now_dow" "$sslots" "$ss" "$se" "$sd"; then
 			reason="schedule"
-		elif [ "${qm:-0}" -gt 0 ]; then
-			local q_bytes=$(( qm * 1048576 ))
-			if [ "$new_bytes" -ge "$q_bytes" ]; then
-				reason="quota"
-			fi
+		elif [ "$quota_over" = "1" ]; then
+			reason="quota"
 		fi
 
 		prev_reason=$(get_prev_reason "$mac")
@@ -567,6 +572,19 @@ apply_rules() {
 	done <<EOF_D
 $(list_devices)
 EOF_D
+
+	# Preserve accumulated quota rows for temporarily disabled devices (Important #7)
+	if [ -r "$USAGE_RAM" ]; then
+		local u_mac u_rest
+		while IFS="$(printf '\t')" read -r u_mac u_rest; do
+			[ -n "$u_mac" ] || continue
+			case "$seen_macs" in
+				*" ${u_mac} "*) continue ;;
+			esac
+			printf '%s\t%s\n' "$u_mac" "$u_rest" >> "$usage_keep"
+			printf '%s\t%s\n' "$u_mac" "$u_rest" >> "$usage_reset"
+		done < "$USAGE_RAM"
+	fi
 
 	if [ "$has_any_rule" = "0" ]; then
 		rm -f "$nft_next" "$tc_next" "$state_next" "$policy_next" "$usage_keep" "$usage_reset" 2>/dev/null || true

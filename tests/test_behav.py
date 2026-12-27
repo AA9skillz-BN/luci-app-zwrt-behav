@@ -37,6 +37,7 @@ class ZwrtBehavTests(unittest.TestCase):
         uc = (ROOT / "root/usr/share/rpcd/ucode/zwrt-behav.uc").read_text(encoding="utf-8")
         self.assertNotIn("(?:", uc)
         self.assertNotIn("/\\x00/", uc)
+        self.assertNotRegex(uc, r"/[^/\n]*(\+\?|\*\?|\?\?)[^/\n]*/", "ucode uses POSIX ERE; lazy quantifiers fail")
         self.assertIn("version: '1.2.0'", uc)
         self.assertIn("server_time", uc)
         self.assertIn("sched_slots", uc)
@@ -278,6 +279,32 @@ class ZwrtBehavTests(unittest.TestCase):
             self.assertEqual(r_stop.returncode, 0, r_stop.stderr)
             self.assertTrue(persist_file.exists())
             self.assertIn("aa:bb:cc:dd:ee:01\t2026-12-22\t5000\t", persist_file.read_text(encoding="utf-8"))
+
+            # 8. Important #6 (32-bit overflow >=2048 MB), #7 (disabled device retains quota), #8 (backward clock jump)
+            (sr / "etc/config/zwrt_behav").write_text(
+                "config global 'main'\n\toption enabled '1'\n\toption lan_dev 'br-lan'\n\toption total_dl_mbps '1000'\n"
+                "config device 'd_aabbccddee01'\n\toption mac 'aa:bb:cc:dd:ee:01'\n\toption enabled '0'\n"
+                "\toption blocked '0'\n\toption quota_mb '100'\n\toption quota_period 'daily'\n"
+                "config device 'd_aabbccddee02'\n\toption mac 'aa:bb:cc:dd:ee:02'\n\toption enabled '1'\n"
+                "\toption blocked '0'\n\toption quota_mb '4096'\n\toption quota_period 'daily'\n",
+                encoding="utf-8",
+            )
+            (sr / "tmp/mock-nft-counters").write_text("cnt_aabbccddee02 1048576\n", encoding="utf-8")
+            (sr / "tmp/zwrt-behav-persist.ts").write_text("4102444800\n", encoding="utf-8")
+            persist_file.unlink()
+            r_bigq = subprocess.run(["sh", script, "apply", "10:00", "1", "2026-12-22"], env=env, capture_output=True, text=True)
+            self.assertEqual(r_bigq.returncode, 0, r_bigq.stderr + r_bigq.stdout)
+            st_big = (sr / "tmp/zwrt-behav-state").read_text(encoding="utf-8")
+            self.assertIn("aa:bb:cc:dd:ee:02\tnone\t", st_big, "4096 MB quota with 1 MB usage must NOT falsely block via 32-bit overflow")
+            ram_ret = (sr / "tmp/zwrt-behav-usage.state").read_text(encoding="utf-8")
+            self.assertIn("aa:bb:cc:dd:ee:01\t2026-12-22\t5000\t", ram_ret, "disabling a device must retain its accumulated quota row")
+            self.assertTrue(persist_file.exists(), "backward clock jump (now < persist_ts) must flush instead of stalling")
+
+            # Now push dev2 past 4096 MiB (4294967296 bytes) -> must trigger quota block accurately
+            (sr / "tmp/mock-nft-counters").write_text("cnt_aabbccddee02 4294967296\n", encoding="utf-8")
+            r_bigq2 = subprocess.run(["sh", script, "tick", "10:05", "1", "2026-12-22"], env=env, capture_output=True, text=True)
+            self.assertEqual(r_bigq2.returncode, 0, r_bigq2.stderr + r_bigq2.stdout)
+            self.assertIn("aa:bb:cc:dd:ee:02\tquota\t", (sr / "tmp/zwrt-behav-state").read_text(encoding="utf-8"))
 
     @unittest.skipUnless(UCODE, "ucode runtime required")
     def test_ucode_rpcd_endpoints(self):
