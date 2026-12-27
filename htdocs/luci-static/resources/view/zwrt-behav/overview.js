@@ -25,7 +25,7 @@ var callSaveGlobal = rpc.declare({
 var callSaveDevice = rpc.declare({
 	object: 'luci.zwrt_behav',
 	method: 'save_device',
-	params: [ 'mac', 'name', 'enabled', 'blocked', 'down_kbps', 'up_kbps', 'sched_enabled', 'sched_start', 'sched_end', 'sched_days', 'quota_mb', 'quota_period' ],
+	params: [ 'mac', 'name', 'enabled', 'blocked', 'down_kbps', 'up_kbps', 'sched_enabled', 'sched_start', 'sched_end', 'sched_days', 'sched_slots', 'quota_mb', 'quota_period' ],
 	expect: {}
 });
 
@@ -115,6 +115,46 @@ function computeHourMask(startHHMM, endHHMM, enabled) {
 	for (var i = 0; i < 24; i++) {
 		var mid = i * 60 + 30;
 		mask[i] = (sMin < eMin) ? (mid >= sMin && mid < eMin) : (mid >= sMin || mid < eMin);
+	}
+	return mask;
+}
+
+function parseSchedSlots(slotsStr, fallbackStart, fallbackEnd, fallbackDays) {
+	var out = [];
+	var raw = String(slotsStr || '').trim();
+	if (raw) {
+		var parts = raw.split(';');
+		for (var i = 0; i < parts.length && out.length < 4; i++) {
+			var m = parts[i].trim().match(/^(\d{2}:\d{2})-(\d{2}:\d{2})@([1-7](?:,[1-7])*)$/);
+			if (m && m[1] !== m[2]) {
+				out.push({ start: m[1], end: m[2], days: m[3] });
+			}
+		}
+	}
+	if (!out.length) {
+		out.push({
+			start: fallbackStart || '23:00',
+			end: fallbackEnd || '07:00',
+			days: fallbackDays || '1,2,3,4,5,6,7'
+		});
+	}
+	return out;
+}
+
+function computeMultiSlotMask(slots, dow, enabled) {
+	var mask = [];
+	for (var h = 0; h < 24; h++) mask.push(false);
+	if (!enabled || !Array.isArray(slots)) return mask;
+	var dowStr = String(dow || 1);
+	for (var i = 0; i < slots.length; i++) {
+		var sl = slots[i];
+		if (!sl) continue;
+		var days = String(sl.days || '1,2,3,4,5,6,7').split(',');
+		if (days.indexOf(dowStr) < 0) continue;
+		var sub = computeHourMask(sl.start, sl.end, true);
+		for (var k = 0; k < 24; k++) {
+			if (sub[k]) mask[k] = true;
+		}
 	}
 	return mask;
 }
@@ -237,6 +277,8 @@ function buildQuotaRingSvg(usedBytes, quotaMb, period) {
 return view.extend({
 	parseHHMM: parseHHMM,
 	computeHourMask: computeHourMask,
+	parseSchedSlots: parseSchedSlots,
+	computeMultiSlotMask: computeMultiSlotMask,
 	toggleScheduleHour: toggleScheduleHour,
 	buildQuotaRingSvg: buildQuotaRingSvg,
 
@@ -249,17 +291,18 @@ return view.extend({
 			var link = document.createElement('link');
 			link.id = 'zwrt-behav-css';
 			link.rel = 'stylesheet';
-			link.href = L.resource('view/zwrt-behav/overview.css') + '?v=1.1.0';
+			link.href = L.resource('view/zwrt-behav/overview.css') + '?v=1.2.0';
 			document.head.appendChild(link);
 		}
 
-		var state = initial || { global: { enabled: true, lan_dev: 'br-lan', total_dl_mbps: 1000 }, devices: [] };
+		var state = initial || { global: { enabled: true, lan_dev: 'br-lan', total_dl_mbps: 1000 }, devices: [], tc_warning: '' };
 		var filter = 'all';
 		var search = '';
 		var pendingSched = {};
 		var ganttExpanded = false;
 
 		var root = E('div', { 'class': 'zb-page' });
+		var tcWarnHost = E('div', { 'class': 'zb-tc-warn', 'hidden': 'hidden' }, '');
 		var kpiHost = E('section', { 'class': 'zb-kpis' });
 		var ganttHost = E('section', { 'class': 'zb-gantt-panel' });
 		var listHost = E('section', { 'class': 'zb-list' });
@@ -277,7 +320,7 @@ return view.extend({
 			dev = dev || {
 				mac: '', name: '', enabled: true, blocked: false,
 				down_kbps: 0, up_kbps: 0,
-				sched_enabled: false, sched_start: '23:00', sched_end: '07:00', sched_days: '1,2,3,4,5,6,7',
+				sched_enabled: false, sched_start: '23:00', sched_end: '07:00', sched_days: '1,2,3,4,5,6,7', sched_slots: '',
 				quota_mb: 0, quota_period: 'daily'
 			};
 
@@ -287,10 +330,13 @@ return view.extend({
 			var upInp = E('input', { 'type': 'number', 'class': 'cbi-input-text', 'min': '0', 'max': '10000', 'step': '1', 'value': String(Math.round((dev.up_kbps || 0) / 1000)) });
 			var blkCb = E('input', { 'type': 'checkbox', 'checked': dev.blocked ? 'checked' : null });
 			var schedCb = E('input', { 'type': 'checkbox', 'checked': dev.sched_enabled ? 'checked' : null });
-			var sStart = E('input', { 'type': 'time', 'class': 'cbi-input-text', 'value': dev.sched_start || '23:00' });
-			var sEnd = E('input', { 'type': 'time', 'class': 'cbi-input-text', 'value': dev.sched_end || '07:00' });
+			var initSlots = parseSchedSlots(dev.sched_slots, dev.sched_start, dev.sched_end, dev.sched_days);
+			var sStart = E('input', { 'type': 'time', 'class': 'cbi-input-text', 'value': initSlots[0].start || '23:00' });
+			var sEnd = E('input', { 'type': 'time', 'class': 'cbi-input-text', 'value': initSlots[0].end || '07:00' });
 			var selectedDays = {};
-			String(dev.sched_days || '1,2,3,4,5,6,7').split(',').forEach(function(d) { if (d) selectedDays[d] = true; });
+			String(initSlots[0].days || '1,2,3,4,5,6,7').split(',').forEach(function(d) { if (d) selectedDays[d] = true; });
+			var extraSlots = initSlots.slice(1);
+			var extraSlotsHost = E('div', { 'class': 'zb-extra-slots' });
 
 			var dayChips = WEEK_LABELS.map(function(w) {
 				var btn = E('button', {
@@ -303,6 +349,56 @@ return view.extend({
 				}, '周' + w.lbl);
 				return btn;
 			});
+
+			function syncDayChips() {
+				WEEK_LABELS.forEach(function(w, idx) {
+					if (dayChips[idx]) dayChips[idx].classList.toggle('is-on', !!selectedDays[w.id]);
+				});
+			}
+
+			function renderExtraSlots() {
+				extraSlotsHost.innerHTML = '';
+				extraSlots.forEach(function(sl, idx) {
+					var exS = E('input', { 'type': 'time', 'class': 'cbi-input-text', 'value': sl.start || '23:00' });
+					var exE = E('input', { 'type': 'time', 'class': 'cbi-input-text', 'value': sl.end || '07:00' });
+					var exD = E('select', { 'class': 'cbi-input-select' }, [
+						E('option', { 'value': '1,2,3,4,5,6,7', 'selected': sl.days === '1,2,3,4,5,6,7' ? 'selected' : null }, '每天'),
+						E('option', { 'value': '1,2,3,4,5', 'selected': sl.days === '1,2,3,4,5' ? 'selected' : null }, '工作日 (一–五)'),
+						E('option', { 'value': '6,7', 'selected': sl.days === '6,7' ? 'selected' : null }, '周末 (六–日)')
+					]);
+					if (sl.days !== '1,2,3,4,5,6,7' && sl.days !== '1,2,3,4,5' && sl.days !== '6,7') {
+						exD.appendChild(E('option', { 'value': sl.days, 'selected': 'selected' }, '周 ' + sl.days));
+					}
+					exS.addEventListener('input', function() { sl.start = (exS.value || '23:00').slice(0, 5); });
+					exE.addEventListener('input', function() { sl.end = (exE.value || '07:00').slice(0, 5); });
+					exD.addEventListener('change', function() { sl.days = exD.value; });
+					extraSlotsHost.appendChild(E('div', { 'class': 'zb-slot-row' }, [
+						E('span', { 'class': 'zb-slot-idx' }, '时段 ' + (idx + 2)),
+						exS, E('span', {}, '至'), exE, exD,
+						E('button', {
+							'type': 'button',
+							'class': 'btn',
+							'click': function() { extraSlots.splice(idx, 1); renderExtraSlots(); }
+						}, '删除')
+					]));
+				});
+			}
+			renderExtraSlots();
+
+			var addSlotBtn = E('button', {
+				'type': 'button',
+				'class': 'btn',
+				'click': function() {
+					if (extraSlots.length >= 3) {
+						msgEl.textContent = '单设备最多支持 4 个独立断网时间槽';
+						return;
+					}
+					schedCb.checked = true;
+					extraSlots.push({ start: '23:30', end: '08:00', days: '6,7' });
+					renderExtraSlots();
+					paintModalGantt();
+				}
+			}, '+ 追加时间槽（最多 4 组）');
 
 			var modalGantt = E('div', { 'class': 'zb-modal-gantt' });
 			function paintModalGantt() {
@@ -345,6 +441,34 @@ return view.extend({
 			]);
 			var msgEl = E('div', { 'class': 'zb-msg' }, '');
 
+			var roleTemplates = [
+				{ lbl: '儿童学习', dn: 20, up: 5, quotaGb: 5, period: 'daily', sched: true, s: '21:30', e: '07:00', d: '1,2,3,4,5', extra: [ { start: '23:00', end: '07:30', days: '6,7' } ] },
+				{ lbl: '访客限速', dn: 30, up: 10, quotaGb: 10, period: 'daily', sched: false, s: '23:00', e: '07:00', d: '1,2,3,4,5,6,7', extra: [] },
+				{ lbl: '夜间睡眠', dn: 0, up: 0, quotaGb: 0, period: 'daily', sched: true, s: '23:00', e: '07:00', d: '1,2,3,4,5,6,7', extra: [] },
+				{ lbl: '工作日专注', dn: 50, up: 20, quotaGb: 0, period: 'daily', sched: true, s: '09:00', e: '18:00', d: '1,2,3,4,5', extra: [] }
+			].map(function(tpl) {
+				return E('button', {
+					'type': 'button',
+					'class': 'zb-preset-btn',
+					'click': function() {
+						downInp.value = String(tpl.dn);
+						upInp.value = String(tpl.up);
+						quotaGbInp.value = String(tpl.quotaGb);
+						periodSel.value = tpl.period;
+						schedCb.checked = !!tpl.sched;
+						sStart.value = tpl.s;
+						sEnd.value = tpl.e;
+						selectedDays = {};
+						tpl.d.split(',').forEach(function(id) { selectedDays[id] = true; });
+						syncDayChips();
+						extraSlots = tpl.extra.map(function(x) { return { start: x.start, end: x.end, days: x.days }; });
+						renderExtraSlots();
+						paintModalGantt();
+						msgEl.textContent = '';
+					}
+				}, tpl.lbl);
+			});
+
 			var speedPresets = [0, 10, 20, 50, 100].map(function(mbps) {
 				return E('button', {
 					'type': 'button',
@@ -367,6 +491,21 @@ return view.extend({
 					}
 					var daysArr = WEEK_LABELS.filter(function(w) { return !!selectedDays[w.id]; }).map(function(w) { return w.id; });
 					if (!daysArr.length) daysArr = ['1','2','3','4','5','6','7'];
+					var s1Start = (sStart.value || '23:00').slice(0, 5);
+					var s1End = (sEnd.value || '07:00').slice(0, 5);
+					var s1Days = daysArr.join(',');
+					var slotsList = [];
+					if (extraSlots.length > 0) {
+						slotsList.push(s1Start + '-' + s1End + '@' + s1Days);
+						for (var ei = 0; ei < extraSlots.length; ei++) {
+							var es = extraSlots[ei];
+							if (es.start === es.end) {
+								msgEl.textContent = '时段 ' + (ei + 2) + ' 的起止时间不能相同';
+								return;
+							}
+							slotsList.push(es.start + '-' + es.end + '@' + (es.days || '1,2,3,4,5,6,7'));
+						}
+					}
 					var dnKbps = Math.max(0, Math.round(Number(downInp.value || 0) * 1000));
 					var upKbps = Math.max(0, Math.round(Number(upInp.value || 0) * 1000));
 					var qMb = Math.max(0, Math.round(Number(quotaGbInp.value || 0) * 1024));
@@ -381,9 +520,10 @@ return view.extend({
 						dnKbps,
 						upKbps,
 						!!schedCb.checked,
-						(sStart.value || '23:00').slice(0, 5),
-						(sEnd.value || '07:00').slice(0, 5),
-						daysArr.join(','),
+						s1Start,
+						s1End,
+						s1Days,
+						slotsList.join(';'),
 						qMb,
 						periodSel.value
 					).then(function(res) {
@@ -408,6 +548,10 @@ return view.extend({
 						E('div', { 'class': 'zb-field' }, [ E('label', {}, '设备名称'), nameInp ])
 					]),
 					E('div', { 'class': 'zb-field' }, [
+						E('label', {}, '场景一键模板'),
+						E('div', { 'class': 'zb-presets' }, roleTemplates)
+					]),
+					E('div', { 'class': 'zb-field' }, [
 						E('label', {}, '快速限速模板（Mbps）'),
 						E('div', { 'class': 'zb-presets' }, speedPresets)
 					]),
@@ -417,13 +561,15 @@ return view.extend({
 					]),
 					E('label', { 'class': 'cbi-checkbox' }, [ blkCb, E('span', {}, '立即手动禁止此设备联网') ]),
 					E('div', { 'class': 'zb-subcard' }, [
-						E('label', { 'class': 'cbi-checkbox' }, [ schedCb, E('span', {}, '启用分时段断网计划（支持跨午夜，可点击下方小时格快选）') ]),
+						E('label', { 'class': 'cbi-checkbox' }, [ schedCb, E('span', {}, '启用分时段断网计划（支持跨午夜与多时段，可点击下方小时格快选主时段）') ]),
 						E('div', { 'class': 'zb-grid-2' }, [
-							E('div', { 'class': 'zb-field' }, [ E('label', {}, '开始断网'), sStart ]),
-							E('div', { 'class': 'zb-field' }, [ E('label', {}, '恢复联网'), sEnd ])
+							E('div', { 'class': 'zb-field' }, [ E('label', {}, '时段 1 开始断网'), sStart ]),
+							E('div', { 'class': 'zb-field' }, [ E('label', {}, '时段 1 恢复联网'), sEnd ])
 						]),
 						modalGantt,
-						E('div', { 'class': 'zb-days' }, dayChips)
+						E('div', { 'class': 'zb-days' }, dayChips),
+						extraSlotsHost,
+						E('div', { 'style': 'margin-top:8px' }, [ addSlotBtn ])
 					]),
 					E('div', { 'class': 'zb-subcard' }, [
 						E('div', { 'class': 'zb-grid-2' }, [
@@ -573,13 +719,18 @@ return view.extend({
 			]));
 
 			shown.forEach(function(d) {
-				var draft = pendingSched[d.mac];
+				var slots = parseSchedSlots(d.sched_slots, d.sched_start, d.sched_end, d.sched_days);
+				var isMulti = slots.length > 1;
+				var draft = isMulti ? null : pendingSched[d.mac];
 				var curEn = draft ? draft.sched_enabled : !!d.sched_enabled;
 				var curS = draft ? draft.sched_start : (d.sched_start || '23:00');
 				var curE = draft ? draft.sched_end : (d.sched_end || '07:00');
-				var mask = computeHourMask(curS, curE, curEn);
-				var daysList = String(d.sched_days || '1,2,3,4,5,6,7').split(',');
-				var activeToday = daysList.indexOf(String(clk.dow)) >= 0;
+				var mask = isMulti
+					? computeMultiSlotMask(slots, clk.dow, curEn)
+					: computeHourMask(curS, curE, curEn);
+				var activeToday = isMulti
+					? slots.some(function(sl) { return String(sl.days || '').split(',').indexOf(String(clk.dow)) >= 0; })
+					: (String(d.sched_days || '1,2,3,4,5,6,7').split(',').indexOf(String(clk.dow)) >= 0);
 
 				var cells = [];
 				for (var h = 0; h < 24; h++) {
@@ -591,8 +742,12 @@ return view.extend({
 							'data-h': String(hr),
 							'aria-pressed': on ? 'true' : 'false',
 							'aria-label': (d.name || d.mac) + ' ' + pad2(hr) + ':00–' + pad2((hr + 1) % 24) + ':00 ' + (on ? '断网时段' : '放行'),
-							'title': pad2(hr) + ':00–' + pad2((hr + 1) % 24) + ':00 · 点击切换',
+							'title': isMulti ? '该设备包含多时段计划，点击打开弹窗编辑' : (pad2(hr) + ':00–' + pad2((hr + 1) % 24) + ':00 · 点击切换'),
 							'click': function() {
+								if (isMulti) {
+									openEditModal(d);
+									return;
+								}
 								var next = toggleScheduleHour(curEn, curS, curE, hr);
 								if (next.clamped_24h) {
 									if (window.zwToast)
@@ -615,7 +770,7 @@ return view.extend({
 				]));
 
 				var devSubParts = [
-					E('span', { 'class': 'zb-g-win' }, curEn ? (curS + '–' + curE) : '未设定时')
+					E('span', { 'class': 'zb-g-win' }, curEn ? (isMulti ? ('多时段 (' + slots.length + ')') : (curS + '–' + curE)) : '未设定时')
 				];
 				if (curEn && !activeToday)
 					devSubParts.push(E('span', { 'class': 'zb-g-offday' }, '今日未生效'));
@@ -640,7 +795,7 @@ return view.extend({
 								d.mac, d.name || '', d.enabled !== false, !!d.blocked,
 								Number(d.down_kbps || 0), Number(d.up_kbps || 0),
 								!!draft.sched_enabled, draft.sched_start, draft.sched_end,
-								d.sched_days || '1,2,3,4,5,6,7', Number(d.quota_mb || 0), d.quota_period || 'daily'
+								d.sched_days || '1,2,3,4,5,6,7', '', Number(d.quota_mb || 0), d.quota_period || 'daily'
 							).then(function(res) {
 								if (res && res.ok) {
 									delete pendingSched[d.mac];
@@ -669,6 +824,12 @@ return view.extend({
 		}
 
 		function paint() {
+			if (state.tc_warning) {
+				tcWarnHost.hidden = false;
+				tcWarnHost.textContent = '检测到局域网接口存在外部 QoS / SQM 队列（' + state.tc_warning + '），已自动保留原队列未覆盖（阻断、配额与上行限速照常生效；建议将 SQM 挂载在 WAN 口而非 LAN 口）。';
+			} else {
+				tcWarnHost.hidden = true;
+			}
 			var devs = (state.devices || []).slice();
 			devs.sort(function(a, b) {
 				if (a.managed !== b.managed) return a.managed ? -1 : 1;
@@ -811,6 +972,7 @@ return view.extend({
 		}
 
 		root.appendChild(header);
+		root.appendChild(tcWarnHost);
 		root.appendChild(kpiHost);
 		root.appendChild(ganttHost);
 		root.appendChild(toolbar);

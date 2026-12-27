@@ -28,11 +28,57 @@ function isValidHHMM(s) {
 	let p = split(s, ':');
 	let h = int(p[0]);
 	let m = int(p[1]);
-	return h >= 0 && h <= 23 && m >= 0 && m <= 59;
+	return h == h && m == m && h >= 0 && h <= 23 && m >= 0 && m <= 59;
 }
 
 function isValidDays(s) {
 	return type(s) == 'string' && length(s) <= 20 && !!match(s, /^[1-7](,[1-7])*$/);
+}
+
+function validateSchedSlots(raw) {
+	if (raw == null)
+		return { ok: true, normalized: '', first: null };
+	let items = [];
+	if (type(raw) == 'array') {
+		for (let it in raw) {
+			if (type(it) != 'object')
+				return { ok: false, error: 'invalid_sched_slots' };
+			push(items, {
+				start: trim('' + (it.start || '')),
+				end: trim('' + (it.end || '')),
+				days: trim('' + (it.days || '1,2,3,4,5,6,7'))
+			});
+		}
+	} else if (type(raw) == 'string') {
+		let s = trim(raw);
+		if (!length(s))
+			return { ok: true, normalized: '', first: null };
+		for (let tok in split(s, ';')) {
+			let t = trim(tok);
+			if (!length(t)) continue;
+			let m = match(t, /^([0-9][0-9]:[0-9][0-9])-([0-9][0-9]:[0-9][0-9])@([1-7](,[1-7])*)$/);
+			if (!m)
+				return { ok: false, error: 'invalid_sched_slots' };
+			push(items, { start: m[1], end: m[2], days: m[3] });
+		}
+	} else {
+		return { ok: false, error: 'invalid_sched_slots' };
+	}
+
+	if (length(items) > 4)
+		return { ok: false, error: 'too_many_sched_slots' };
+
+	let out = [];
+	for (let it in items) {
+		if (!isValidHHMM(it.start) || !isValidHHMM(it.end) || it.start == it.end || !isValidDays(it.days))
+			return { ok: false, error: 'invalid_sched_slots' };
+		push(out, it.start + '-' + it.end + '@' + it.days);
+	}
+	return {
+		ok: true,
+		normalized: join(';', out),
+		first: length(items) > 0 ? items[0] : null
+	};
 }
 
 function runBehav(args) {
@@ -100,17 +146,27 @@ function readRuntimeState() {
 			if (length(p) >= 3) {
 				let m = normMac(p[0]);
 				if (m) {
+					let v6s = [];
+					if (length(p) >= 5 && length(p[4]) > 0) {
+						for (let a in split(p[4], ',')) {
+							let ta = trim(a);
+							if (length(ta)) push(v6s, ta);
+						}
+					}
 					state[m] = {
 						block_reason: p[1] || 'none',
 						used_bytes: int(p[2] || '0'),
-						ip: p[3] || ''
+						ip: p[3] || '',
+						ip6s: v6s
 					};
 				}
 			}
 		}
 	}
-	let usage = readfile(sp('/etc/zwrt-behav-usage.state'));
-	if (usage) {
+	// Prefer hot RAM counters (/tmp/zwrt-behav-usage.state), fallback to Overlay checkpoint (/etc)
+	for (let upath in [ '/tmp/zwrt-behav-usage.state', '/etc/zwrt-behav-usage.state' ]) {
+		let usage = readfile(sp(upath));
+		if (!usage) continue;
 		for (let line in split(usage, '\n')) {
 			let p = split(trim(line), '\t');
 			if (length(p) >= 3) {
@@ -119,7 +175,8 @@ function readRuntimeState() {
 					state[m] = {
 						block_reason: 'none',
 						used_bytes: int(p[2] || '0'),
-						ip: ''
+						ip: '',
+						ip6s: []
 					};
 				}
 			}
@@ -155,6 +212,7 @@ const methods = {
 				lan_dev: '' + (c.get('zwrt_behav', 'main', 'lan_dev') || 'br-lan'),
 				total_dl_mbps: int(c.get('zwrt_behav', 'main', 'total_dl_mbps') || '1000')
 			};
+			let tc_warning = trim(readfile(sp('/tmp/zwrt-behav-tc-warn')) || '');
 
 			let clients = readOnlineClients(c);
 			let runtime = readRuntimeState();
@@ -166,12 +224,13 @@ const methods = {
 				if (!m) return;
 				seen[m] = true;
 				let cl = clients[m] || {};
-				let rt = runtime[m] || { block_reason: 'none', used_bytes: 0 };
+				let rt = runtime[m] || { block_reason: 'none', used_bytes: 0, ip6s: [] };
 				push(devices, {
 					section: s['.name'],
 					mac: m,
 					name: '' + (s.name || cl.alias || cl.hostname || m),
 					ip: cl.ip || rt.ip || '',
+					ip6s: rt.ip6s || [],
 					online: !!cl.online,
 					managed: true,
 					enabled: (s.enabled != '0'),
@@ -183,6 +242,7 @@ const methods = {
 					sched_start: '' + (s.sched_start || '23:00'),
 					sched_end: '' + (s.sched_end || '07:00'),
 					sched_days: '' + (s.sched_days || '1,2,3,4,5,6,7'),
+					sched_slots: '' + (s.sched_slots || ''),
 					quota_mb: int(s.quota_mb || '0'),
 					quota_period: '' + (s.quota_period || 'daily'),
 					used_bytes: rt.used_bytes || 0
@@ -197,6 +257,7 @@ const methods = {
 					mac: m,
 					name: cl.alias || cl.hostname || m,
 					ip: cl.ip || '',
+					ip6s: [],
 					online: !!cl.online,
 					managed: false,
 					enabled: true,
@@ -208,13 +269,14 @@ const methods = {
 					sched_start: '23:00',
 					sched_end: '07:00',
 					sched_days: '1,2,3,4,5,6,7',
+					sched_slots: '',
 					quota_mb: 0,
 					quota_period: 'daily',
 					used_bytes: 0
 				});
 			}
 
-			return { ok: true, version: '1.1.0', server_time: readServerTime(), global, devices };
+			return { ok: true, version: '1.2.0', server_time: readServerTime(), tc_warning, global, devices };
 		}
 	},
 
@@ -225,7 +287,7 @@ const methods = {
 			if (!match(dev, /^[A-Za-z0-9._-]+$/))
 				return { ok: false, error: 'invalid_lan_dev' };
 			let dl = int(req.args.total_dl_mbps || 1000);
-			if (dl < 10 || dl > 10000)
+			if (dl != dl || dl < 10 || dl > 10000)
 				return { ok: false, error: 'invalid_total_dl' };
 
 			let c = cursor();
@@ -252,6 +314,7 @@ const methods = {
 			sched_start: '23:00',
 			sched_end: '07:00',
 			sched_days: '1,2,3,4,5,6,7',
+			sched_slots: '',
 			quota_mb: 0,
 			quota_period: 'daily'
 		},
@@ -262,7 +325,7 @@ const methods = {
 			let dn = int(req.args.down_kbps || 0);
 			let up = int(req.args.up_kbps || 0);
 			let qm = int(req.args.quota_mb || 0);
-			if (dn < 0 || dn > 10000000 || up < 0 || up > 10000000 || qm < 0 || qm > 10000000)
+			if (dn != dn || up != up || qm != qm || dn < 0 || dn > 10000000 || up < 0 || up > 10000000 || qm < 0 || qm > 10000000)
 				return { ok: false, error: 'invalid_numeric_range' };
 
 			let ss = '' + (req.args.sched_start || '23:00');
@@ -275,6 +338,15 @@ const methods = {
 				return { ok: false, error: 'invalid_schedule_days' };
 			if (qp != 'daily' && qp != 'monthly')
 				return { ok: false, error: 'invalid_quota_period' };
+
+			let slotsCheck = validateSchedSlots(req.args.sched_slots);
+			if (!slotsCheck.ok)
+				return { ok: false, error: slotsCheck.error };
+			if (slotsCheck.first) {
+				ss = slotsCheck.first.start;
+				se = slotsCheck.first.end;
+				sd = slotsCheck.first.days;
+			}
 
 			let sec = secNameForMac(mac);
 			let c = cursor();
@@ -289,6 +361,7 @@ const methods = {
 			c.set('zwrt_behav', sec, 'sched_start', ss);
 			c.set('zwrt_behav', sec, 'sched_end', se);
 			c.set('zwrt_behav', sec, 'sched_days', sd);
+			c.set('zwrt_behav', sec, 'sched_slots', slotsCheck.normalized);
 			c.set('zwrt_behav', sec, 'quota_mb', '' + qm);
 			c.set('zwrt_behav', sec, 'quota_period', qp);
 			c.commit('zwrt_behav');

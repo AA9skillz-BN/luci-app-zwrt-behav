@@ -19,7 +19,7 @@ class ZwrtBehavTests(unittest.TestCase):
     def test_package_layout_contracts_and_syntax(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertIn("PKG_NAME:=luci-app-zwrt-behav", makefile)
-        self.assertIn("PKG_VERSION:=1.1.0", makefile)
+        self.assertIn("PKG_VERSION:=1.2.0", makefile)
         self.assertIn("PKGARCH:=all", makefile)
         self.assertNotIn("$$f", makefile)
 
@@ -37,11 +37,21 @@ class ZwrtBehavTests(unittest.TestCase):
         uc = (ROOT / "root/usr/share/rpcd/ucode/zwrt-behav.uc").read_text(encoding="utf-8")
         self.assertNotIn("(?:", uc)
         self.assertNotIn("/\\x00/", uc)
-        self.assertIn("version: '1.1.0'", uc)
+        self.assertIn("version: '1.2.0'", uc)
         self.assertIn("server_time", uc)
+        self.assertIn("sched_slots", uc)
+        self.assertIn("tc_warning", uc)
+
+        sh_src = (ROOT / "root/usr/sbin/zwrt-behav").read_text(encoding="utf-8")
+        self.assertIn("0x7f000000", sh_src)
+        self.assertIn("0x80ffffff", sh_src)
+        self.assertIn("flock", sh_src)
+        self.assertIn("zwrt-behav-tc-owned", sh_src)
+        self.assertNotIn("chain postrouting", sh_src, "download marks must live in forward (priority filter - 5)")
+        self.assertNotIn("ether daddr", sh_src, "ether daddr is ineffective for L3 routed WAN->LAN packets")
 
         ov_js = (ROOT / "htdocs/luci-static/resources/view/zwrt-behav/overview.js").read_text(encoding="utf-8")
-        for tok in ("?v=1.1.0", "computeHourMask", "toggleScheduleHour", "buildQuotaRingSvg", "zb-gantt-panel"):
+        for tok in ("?v=1.2.0", "computeHourMask", "computeMultiSlotMask", "parseSchedSlots", "toggleScheduleHour", "buildQuotaRingSvg", "zb-gantt-panel", "儿童学习", "访客限速", "夜间睡眠", "工作日专注"):
             self.assertIn(tok, ov_js)
         # Important #5: paintGantt must sort by persisted sched_enabled (never pendingSched), and clear pendingSched on modal save/delete
         self.assertNotIn("pendingSched[a.mac] ? pendingSched[a.mac].sched_enabled", ov_js)
@@ -150,6 +160,125 @@ class ZwrtBehavTests(unittest.TestCase):
             self.assertEqual(res4.returncode, 0, res4.stderr)
             self.assertIn("aa:bb:cc:dd:ee:02\tnone\t0", (sr / "tmp/zwrt-behav-state").read_text(encoding="utf-8"))
 
+    def test_v120_ram_usage_skip_rebuild_ipv6_bitmask_sqm_guard_and_multislot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            (sr / "etc/config").mkdir(parents=True)
+            (sr / "proc/net").mkdir(parents=True)
+            (sr / "tmp").mkdir(parents=True)
+            (sr / "proc/net/arp").write_text(
+                "IP address HW type Flags HW address Mask Device\n"
+                "192.168.10.20 0x1 0x2 aa:bb:cc:dd:ee:01 * br-lan\n"
+                "192.168.10.21 0x1 0x2 aa:bb:cc:dd:ee:02 * br-lan\n",
+                encoding="utf-8",
+            )
+            (sr / "tmp/mock-ip6-neigh").write_text(
+                "240e:390::20 dev br-lan lladdr aa:bb:cc:dd:ee:01 REACHABLE\n"
+                "fe80::1234 dev br-lan lladdr aa:bb:cc:dd:ee:01 REACHABLE\n"
+                "240e:390::21 dev br-lan lladdr aa:bb:cc:dd:ee:02 STALE\n"
+                "240e:390::dead dev br-lan lladdr aa:bb:cc:dd:ee:02 FAILED\n",
+                encoding="utf-8",
+            )
+            (sr / "etc/config/zwrt_behav").write_text(
+                "config global 'main'\n\toption enabled '1'\n\toption lan_dev 'br-lan'\n\toption total_dl_mbps '1000'\n"
+                "config device 'd_aabbccddee01'\n\toption mac 'aa:bb:cc:dd:ee:01'\n\toption enabled '1'\n"
+                "\toption blocked '0'\n\toption down_kbps '20000'\n\toption up_kbps '80'\n"
+                "\toption sched_enabled '1'\n\toption sched_start '21:30'\n\toption sched_end '07:00'\n\toption sched_days '1,2,3,4,5'\n"
+                "\toption sched_slots '21:30-07:00@1,2,3,4,5;23:30-08:00@6,7'\n"
+                "\toption quota_mb '100'\n\toption quota_period 'daily'\n"
+                "config device 'd_aabbccddee02'\n\toption mac 'aa:bb:cc:dd:ee:02'\n\toption enabled '1'\n"
+                "\toption blocked '0'\n\toption down_kbps '0'\n\toption up_kbps '0'\n"
+                "\toption quota_mb '10'\n\toption quota_period 'daily'\n",
+                encoding="utf-8",
+            )
+            (sr / "tmp/mock-nft-counters").write_text("cnt_aabbccddee01 1000\ncnt_aabbccddee02 500\n", encoding="utf-8")
+            env = dict(os.environ, ZWRT_BEHAV_SYSROOT=str(sr))
+            script = str(ROOT / "root/usr/sbin/zwrt-behav")
+
+            # 1. Initial apply at Monday 10:00 (allowed) -> forward bitmask marks, IPv6, 0x7f000000 no-offload, burst>=32
+            r0 = subprocess.run(["sh", script, "apply", "10:00", "1", "2026-12-22"], env=env, capture_output=True, text=True)
+            self.assertEqual(r0.returncode, 0, r0.stderr + r0.stdout)
+            nft0 = (sr / "tmp/zwrt-behav.nft").read_text(encoding="utf-8")
+            self.assertIn('oifname "br-lan" ip daddr 192.168.10.20 meta mark set meta mark & 0x80ffffff | 0x01000000 ct mark set ct mark & 0x80ffffff | 0x01000000', nft0)
+            self.assertIn('oifname "br-lan" ip6 daddr { 240e:390::20 } meta mark set meta mark & 0x80ffffff | 0x01000000 ct mark set ct mark & 0x80ffffff | 0x01000000', nft0)
+            self.assertNotIn("fe80::1234", nft0)
+            self.assertNotIn("240e:390::dead", nft0)
+            self.assertIn("0x7f000000", nft0, "quota-only device must receive NO_OFFLOAD_ONLY slot 127 mark")
+            self.assertIn("burst 32 kbytes", nft0, "low upload rate must keep at least 32kB burst")
+            self.assertEqual((sr / "tmp/zwrt-behav-nft-applied").read_text(encoding="utf-8").strip(), "1")
+
+            # Remove /etc usage file if created on initial apply so we verify zero Flash writes during ticks
+            persist_file = sr / "etc/zwrt-behav-usage.state"
+            if persist_file.exists():
+                persist_file.unlink()
+            flushed_flag = sr / "tmp/zwrt-behav-flushed"
+            if flushed_flag.exists():
+                flushed_flag.unlink()
+
+            # 2. Review Focus #3: No-op tick #1 -> skips rebuild, keeps last_nft=2500, zero Flash write
+            (sr / "tmp/mock-nft-counters").write_text("cnt_aabbccddee01 2500\ncnt_aabbccddee02 500\n", encoding="utf-8")
+            r1 = subprocess.run(["sh", script, "tick", "10:01", "1", "2026-12-22"], env=env, capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 0, r1.stderr + r1.stdout)
+            self.assertEqual((sr / "tmp/zwrt-behav-nft-applied").read_text(encoding="utf-8").strip(), "1", "unchanged tick must skip nft rebuild")
+            ram1 = (sr / "tmp/zwrt-behav-usage.state").read_text(encoding="utf-8")
+            self.assertIn("aa:bb:cc:dd:ee:01\t2026-12-22\t3500\t2500", ram1)
+            self.assertFalse(persist_file.exists(), "unchanged tick within 1h must not write Overlay Flash")
+            self.assertFalse(flushed_flag.exists(), "unchanged tick must not flush flowtable")
+
+            # 3. No-op tick #2 -> delta = 4000 - 2500 = 1500 -> total 5000 (no double-counting!)
+            (sr / "tmp/mock-nft-counters").write_text("cnt_aabbccddee01 4000\ncnt_aabbccddee02 500\n", encoding="utf-8")
+            r2 = subprocess.run(["sh", script, "tick", "10:02", "1", "2026-12-22"], env=env, capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 0, r2.stderr + r2.stdout)
+            self.assertEqual((sr / "tmp/zwrt-behav-nft-applied").read_text(encoding="utf-8").strip(), "1")
+            ram2 = (sr / "tmp/zwrt-behav-usage.state").read_text(encoding="utf-8")
+            self.assertIn("aa:bb:cc:dd:ee:01\t2026-12-22\t5000\t4000", ram2)
+
+            # 4. Passive IPv6 privacy address churn -> updates nft WITHOUT flushing fw4 flowtable
+            (sr / "tmp/mock-ip6-neigh").write_text(
+                "240e:390::20 dev br-lan lladdr aa:bb:cc:dd:ee:01 REACHABLE\n"
+                "240e:390::99 dev br-lan lladdr aa:bb:cc:dd:ee:01 REACHABLE\n"
+                "240e:390::21 dev br-lan lladdr aa:bb:cc:dd:ee:02 STALE\n",
+                encoding="utf-8",
+            )
+            r_v6 = subprocess.run(["sh", script, "tick", "10:03", "1", "2026-12-22"], env=env, capture_output=True, text=True)
+            self.assertEqual(r_v6.returncode, 0, r_v6.stderr + r_v6.stdout)
+            self.assertEqual((sr / "tmp/zwrt-behav-nft-applied").read_text(encoding="utf-8").strip(), "2")
+            self.assertIn("240e:390::99", (sr / "tmp/zwrt-behav.nft").read_text(encoding="utf-8"))
+            self.assertFalse(flushed_flag.exists(), "passive IPv6 privacy rotation must not flush router flowtable")
+
+            # 5. Multi-slot evaluation: Mon 22:00 blocked (Slot 1), Sat 22:00 allowed, Sat 23:45 blocked (Slot 2)
+            (sr / "tmp/mock-nft-counters").write_text("cnt_aabbccddee01 0\ncnt_aabbccddee02 0\n", encoding="utf-8")
+            r_mon = subprocess.run(["sh", script, "tick", "22:00", "1", "2026-12-22"], env=env, capture_output=True, text=True)
+            self.assertEqual(r_mon.returncode, 0, r_mon.stderr)
+            self.assertIn("aa:bb:cc:dd:ee:01\tschedule\t5000", (sr / "tmp/zwrt-behav-state").read_text(encoding="utf-8"))
+            self.assertTrue(flushed_flag.exists(), "none -> schedule block transition must flush flowtable")
+            nft_blk = (sr / "tmp/zwrt-behav.nft").read_text(encoding="utf-8")
+            self.assertIn("blocked_ips4", nft_blk)
+            self.assertIn("blocked_ips6", nft_blk)
+
+            r_sat_ok = subprocess.run(["sh", script, "tick", "22:00", "6", "2026-12-22"], env=env, capture_output=True, text=True)
+            self.assertEqual(r_sat_ok.returncode, 0, r_sat_ok.stderr)
+            self.assertIn("aa:bb:cc:dd:ee:01\tnone\t5000", (sr / "tmp/zwrt-behav-state").read_text(encoding="utf-8"))
+
+            r_sat_blk = subprocess.run(["sh", script, "tick", "23:45", "6", "2026-12-22"], env=env, capture_output=True, text=True)
+            self.assertEqual(r_sat_blk.returncode, 0, r_sat_blk.stderr)
+            self.assertIn("aa:bb:cc:dd:ee:01\tschedule\t5000", (sr / "tmp/zwrt-behav-state").read_text(encoding="utf-8"))
+
+            # 6. SQM non-destructive guard: foreign cake qdisc on br-lan is preserved with tc_warning
+            (sr / "tmp/mock-tc-qdisc").write_text("qdisc cake 8001: root refcnt 2 bandwidth 500Mbit\n", encoding="utf-8")
+            if (sr / "tmp/zwrt-behav-tc-owned").exists():
+                (sr / "tmp/zwrt-behav-tc-owned").unlink()
+            r_sqm = subprocess.run(["sh", script, "apply", "10:00", "1", "2026-12-22"], env=env, capture_output=True, text=True)
+            self.assertEqual(r_sqm.returncode, 0, r_sqm.stderr)
+            self.assertIn("foreign_qdisc:cake:br-lan", (sr / "tmp/zwrt-behav-tc-warn").read_text(encoding="utf-8"))
+            self.assertFalse((sr / "tmp/zwrt-behav-tc-owned").exists(), "must not claim ownership over foreign SQM qdisc")
+
+            # 7. stop persists RAM usage safely to /etc/zwrt-behav-usage.state
+            r_stop = subprocess.run(["sh", script, "stop"], env=env, capture_output=True, text=True)
+            self.assertEqual(r_stop.returncode, 0, r_stop.stderr)
+            self.assertTrue(persist_file.exists())
+            self.assertIn("aa:bb:cc:dd:ee:01\t2026-12-22\t5000\t", persist_file.read_text(encoding="utf-8"))
+
     @unittest.skipUnless(UCODE, "ucode runtime required")
     def test_ucode_rpcd_endpoints(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -192,6 +321,8 @@ export function cursor() {
             (sr / "proc/net").mkdir(parents=True)
             (sr / "tmp").mkdir(parents=True)
             (sr / "proc/net/arp").write_text("IP HW Flags MAC Mask Dev\n192.168.10.50 0x1 0x2 aa:bb:cc:dd:ee:01 * br-lan\n", encoding="utf-8")
+            (sr / "tmp/zwrt-behav-usage.state").write_text("aa:bb:cc:dd:ee:01\t2026-12-22\t8888\t0\n", encoding="utf-8")
+            (sr / "tmp/zwrt-behav-tc-warn").write_text("foreign_qdisc:cake:br-lan\n", encoding="utf-8")
             harness = root / "run.uc"
             harness.write_text(
                 f"""'use strict';
@@ -199,11 +330,12 @@ let fn = loadfile('{ROOT / "root/usr/share/rpcd/ucode/zwrt-behav.uc"}', {{ raw_m
 let m = fn()['luci.zwrt_behav'];
 let o1 = m.overview.call();
 let bad = m.save_device.call({{ args: {{ mac: 'bad' }} }});
-let s1 = m.save_device.call({{ args: {{ mac: 'aa:bb:cc:dd:ee:01', name: '主力平板', enabled: true, blocked: false, down_kbps: 20000, up_kbps: 5000, sched_enabled: true, sched_start: '23:00', sched_end: '07:00', sched_days: '1,2,3,4,5', quota_mb: 2048, quota_period: 'daily' }} }});
+let badSlot = m.save_device.call({{ args: {{ mac: 'aa:bb:cc:dd:ee:01', sched_enabled: true, sched_slots: '22:00-22:00@1,2' }} }});
+let s1 = m.save_device.call({{ args: {{ mac: 'aa:bb:cc:dd:ee:01', name: '主力平板', enabled: true, blocked: false, down_kbps: 20000, up_kbps: 5000, sched_enabled: true, sched_start: '21:30', sched_end: '07:00', sched_days: '1,2,3,4,5', sched_slots: '21:30-07:00@1,2,3,4,5;23:30-08:00@6,7', quota_mb: 2048, quota_period: 'daily' }} }});
 let o2 = m.overview.call();
 let b1 = m.toggle_block.call({{ args: {{ mac: 'aa:bb:cc:dd:ee:01', blocked: true }} }});
 let d1 = m.delete_device.call({{ args: {{ mac: 'aa:bb:cc:dd:ee:01' }} }});
-print(sprintf('%J\\n', {{ o1, bad, s1, o2, b1, d1 }}));
+print(sprintf('%J\\n', {{ o1, bad, badSlot, s1, o2, b1, d1 }}));
 """,
                 encoding="utf-8",
             )
@@ -219,13 +351,17 @@ print(sprintf('%J\\n', {{ o1, bad, s1, o2, b1, d1 }}));
             )
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             out = json.loads(res.stdout)
-            self.assertEqual(out["o1"]["version"], "1.1.0")
+            self.assertEqual(out["o1"]["version"], "1.2.0")
+            self.assertEqual(out["o1"]["tc_warning"], "foreign_qdisc:cake:br-lan")
             self.assertEqual(out["o1"]["server_time"], {"hhmm": "01:30", "hour": 1, "minute": 30, "dow": 1})
             self.assertEqual(out["o1"]["devices"][0]["name"], "主力平板")
             self.assertFalse(out["bad"]["ok"])
+            self.assertFalse(out["badSlot"]["ok"])
             self.assertTrue(out["s1"]["ok"])
             self.assertTrue(out["o2"]["devices"][0]["managed"])
             self.assertEqual(out["o2"]["devices"][0]["down_kbps"], 20000)
+            self.assertEqual(out["o2"]["devices"][0]["used_bytes"], 8888)
+            self.assertEqual(out["o2"]["devices"][0]["sched_slots"], "21:30-07:00@1,2,3,4,5;23:30-08:00@6,7")
             self.assertTrue(out["b1"]["blocked"])
             self.assertTrue(out["d1"]["ok"])
 
@@ -242,8 +378,24 @@ const mod = new Function('view', 'rpc', 'ui', src)(view, rpc, ui);
 
 assert.strictEqual(typeof mod.parseHHMM, 'function');
 assert.strictEqual(typeof mod.computeHourMask, 'function');
+assert.strictEqual(typeof mod.parseSchedSlots, 'function');
+assert.strictEqual(typeof mod.computeMultiSlotMask, 'function');
 assert.strictEqual(typeof mod.toggleScheduleHour, 'function');
 assert.strictEqual(typeof mod.buildQuotaRingSvg, 'function');
+
+// Multi-slot parsing & weekday/weekend union mask
+const slots = mod.parseSchedSlots('21:30-07:00@1,2,3,4,5;14:00-16:00@1,2,3,4,5;23:30-08:00@6,7', '23:00', '07:00', '1,2,3,4,5,6,7');
+assert.strictEqual(slots.length, 3);
+const monMask = mod.computeMultiSlotMask(slots, 1, true);
+assert.strictEqual(monMask[14], true);
+assert.strictEqual(monMask[15], true);
+assert.strictEqual(monMask[16], false);
+assert.strictEqual(monMask[22], true);
+const satMask = mod.computeMultiSlotMask(slots, 6, true);
+assert.strictEqual(satMask[14], false);
+assert.strictEqual(satMask[22], false);
+assert.strictEqual(satMask[0], true);
+assert.strictEqual(satMask[7], true);
 
 // 1. computeHourMask: daytime, cross-midnight, disabled, empty
 const mDay = mod.computeHourMask('09:00', '17:00', true);
